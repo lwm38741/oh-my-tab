@@ -448,7 +448,6 @@ const PICKER_GEAR_GLYPH_SIZE: f64 = 13.0;
 /// The pin button sits left of the close button: the same 28pt hit target and family as the gear,
 /// so the row reads as one group. Its glyph size matches the gear's for the same reason (both are
 /// SF Symbols, which do not follow the button's font).
-const PICKER_PIN_GLYPH_SIZE: f64 = PICKER_GEAR_GLYPH_SIZE;
 /// The gap under the search bar (the v2 mock's `.panel-head` padding-bottom, 10px).
 const SEARCH_GAP_Y: f64 = 10.0;
 /// The footer's height: the mock's `.panel-foot` 38px.
@@ -1025,7 +1024,7 @@ pub(super) fn init_collection_gate() {
 }
 
 /// Mirror the recording state in the panel header's orb: the glyph swaps between pause and a
-/// filled play (the `set_pin_button_style` precedent for a stateful glyph), and the tooltip and
+/// filled play, and the tooltip and
 /// accessibility label name the action the click performs.
 pub(super) fn refresh_pause_button() {
     let paused = collection_paused() || CONFIG.read().map(|c| c.clipboard.paused).unwrap_or(false);
@@ -4949,53 +4948,6 @@ mod tests {
         assert_eq!(flipped.origin.y, POPOVER_TOP);
     }
 
-    /// A short panel must still show the WHOLE menu: the picker shrinks to `picker_min_height`
-    /// when the list is short, and a fixed 296pt menu hung below the anchor lost its housekeeping
-    /// rows ("clear all", "settings…") off the panel's bottom edge. The rows compress just enough
-    /// that the menu fits, and never below `POPOVER_MIN_ROW_H`.
-    #[test]
-    fn a_short_panel_compresses_the_menu_instead_of_clipping_it() {
-        use super::detail::{
-            filter_popover_frame, filter_popover_height, filter_popover_row_h, filter_popover_top,
-            top_offset_of,
-        };
-        use super::{POPOVER_BOTTOM_INSET, POPOVER_MIN_ROW_H, POPOVER_ROW_H, POPOVER_TOP};
-        let rows = (super::CLIP_FILTER_ROWS.len() + super::popover_tail_row_count()) as f64;
-        // Roomy panel: the mock's row height and anchor, and the menu fits with room to spare.
-        assert_eq!(filter_popover_row_h(1000.0), POPOVER_ROW_H);
-        let tall_h = filter_popover_height(1000.0);
-        assert_eq!(filter_popover_top(1000.0, tall_h), POPOVER_TOP);
-        assert!(filter_popover_frame(1000.0, false).size.height == tall_h);
-        // Minimum-height panel: compressed rows, and every row still inside the panel.
-        let min_h = super::picker_min_height();
-        let row_h = filter_popover_row_h(min_h);
-        assert!(
-            row_h < POPOVER_ROW_H,
-            "a short panel must compress the rows"
-        );
-        assert!(
-            row_h >= POPOVER_MIN_ROW_H,
-            "rows must stay legible/clickable"
-        );
-        let h = filter_popover_height(min_h);
-        let top = filter_popover_top(min_h, h);
-        assert!(
-            top + h <= min_h + 0.001,
-            "the whole menu must fit the panel it is anchored to (top={top}, h={h}, panel={min_h})"
-        );
-        assert_eq!(h, super::detail::filter_popover_fixed_h() + rows * row_h);
-        let frame = filter_popover_frame(min_h, false);
-        assert_eq!(frame.size.height, h);
-        assert_eq!(
-            top_offset_of(frame.origin.y, min_h, frame.size.height, false),
-            top
-        );
-        // Bottom margin is respected unless the panel is shorter than the minimum row height
-        // allows; a degenerate panel pins the menu to the top rather than starting above it.
-        assert!(top + h + POPOVER_BOTTOM_INSET >= min_h - 0.001);
-        assert_eq!(filter_popover_top(10.0, h), 0.0);
-    }
-
     /// The shared opaque reference surface keeps readable inks and a distinct selected row.
     /// Its border and shadow, rather than a fill contrast threshold, separate it from the picker.
     #[test]
@@ -6609,5 +6561,17 @@ mod tests {
         assert_eq!(super::FOOTER_H, 38.0);
         assert_eq!(super::PICKER_MIN_HEIGHT, 280.0);
         assert_eq!(super::PICKER_MAX_HEIGHT, 580.0);
+        // The retired options popover used to raise the floor to fit its menu (~408pt); with no
+        // popover, a short or empty history is exactly the documented 280pt floor.
+        assert_eq!(super::picker_min_height(), super::PICKER_MIN_HEIGHT);
+        // Collapsed search: the star is the second icon in the left cluster. Expanded: it moves to
+        // the trailing edge, clear of the 410pt field, instead of being covered by it.
+        assert_eq!(
+            super::text_style::footer_favorites_button_x(false, PICKER_W),
+            46.0
+        );
+        let expanded_x = super::text_style::footer_favorites_button_x(true, PICKER_W);
+        assert_eq!(expanded_x, 430.0);
+        assert!(expanded_x + 28.0 <= PICKER_W - 12.0);
     }
 }

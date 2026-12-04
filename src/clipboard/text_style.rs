@@ -7,6 +7,21 @@ use crate::callback_guard;
 const ROW_TEXT_SIZE: f64 = 12.5;
 const ROW_CODE_SIZE: f64 = 11.5;
 const FOOTER_TEXT_SIZE: f64 = 10.5;
+/// The footer's icon buttons are 28pt hit targets inside the 38pt row; the search toggle and
+/// the favorites star sit 6pt apart in the collapsed state.
+const FOOTER_ICON_BTN: f64 = 28.0;
+const FOOTER_ICON_GAP: f64 = 6.0;
+
+/// The favorites star's x in the footer. Collapsed: the second icon in the left cluster.
+/// Expanded search: the field fills the left side, so the star moves to the trailing edge and
+/// stays reachable (spacing it after the field's 12pt inset and before the same inset).
+pub(super) fn footer_favorites_button_x(expanded: bool, footer_w: f64) -> f64 {
+    if expanded {
+        footer_w - FOOTER_PAD_X - FOOTER_ICON_BTN
+    } else {
+        FOOTER_PAD_X + FOOTER_ICON_BTN + FOOTER_ICON_GAP
+    }
+}
 
 /// The material an attributed string's ink was resolved for. The ink comes from `glass::panel_ink`, which
 /// picks a *different colour object* per material (a dynamic system colour for frost, a palette colour
@@ -425,62 +440,6 @@ unsafe fn set_header_orb_surface(button: *mut AnyObject, active: bool, hovered: 
     let _: () = msg_send![layer, setBorderWidth: 1.0f64];
     crate::ffi::layer_set_border(layer, crate::ffi::hex_to_cg_color(border));
     crate::ffi::layer_set_background(layer, crate::ffi::hex_to_cg_color(fill));
-}
-
-/// The header's pin button. It is the corner row's third glyph and keeps that family - no bezel,
-/// no border, one faint hover wash - but unlike its two neighbours it has a **persistent selected
-/// state**: the pin is either set or not, so its ink and its glyph both change. That is the
-/// documented exception in `docs/design-style-en.md` §10 (the corner row's first stateful control);
-/// the amendment landed in the same change.
-///
-/// The glyph is replaced per state rather than tinted: an SF Symbol image is not a template here, so
-/// `contentTintColor` would not reach it. Filled = pinned, outline = unpinned.
-pub(super) unsafe fn set_pin_button_style(button: *mut AnyObject, pinned: bool, hovered: bool) {
-    if button.is_null() {
-        return;
-    }
-    let palette = clipboard_palette();
-    // The pinned state and hover share the primary ink; what separates them is the glyph (filled
-    // vs outline) and the hover wash below, never the ink.
-    let (tint, role) = if pinned || hovered {
-        (palette.primary_text, crate::glass::PanelInk::Primary)
-    } else {
-        (palette.secondary_text, crate::glass::PanelInk::Secondary)
-    };
-    // The symbol name carries the state: a filled pin when set, the outline when not.
-    let symbol = if pinned { "pin.fill" } else { "pin" };
-    let symbol_name = make_nsstring(symbol);
-    let image: *mut AnyObject = msg_send![
-        class!(NSImage),
-        imageWithSystemSymbolName: symbol_name,
-        accessibilityDescription: std::ptr::null::<AnyObject>()
-    ];
-    CFRelease(symbol_name as *const c_void);
-    if !image.is_null() {
-        let config: *mut AnyObject = msg_send![
-            class!(NSImageSymbolConfiguration),
-            configurationWithPointSize: PICKER_PIN_GLYPH_SIZE,
-            weight: crate::theme::FONT_WEIGHT_REGULAR
-        ];
-        let image: *mut AnyObject = msg_send![image, imageWithSymbolConfiguration: config];
-        let _: () = msg_send![image, setTemplate: true];
-        let _: () = msg_send![button, setImage: image];
-    }
-    let _: () = msg_send![button, setContentTintColor: crate::glass::panel_ink(tint, role)];
-    set_header_orb_surface(button, pinned, hovered);
-    // The state must be readable without seeing the glyph: a filled/outline pin is a colour
-    // distinction, so the label is what actually states it (design review, round 1 CONCERN 3).
-    let label_key = if pinned {
-        "clipboard.pin_on"
-    } else {
-        "clipboard.pin_off"
-    };
-    let label = make_nsstring(&t(label_key));
-    let _: () = msg_send![button, setAccessibilityLabel: label];
-    CFRelease(label as *const c_void);
-    let tooltip = make_nsstring(&t("clipboard.pin_tooltip"));
-    let _: () = msg_send![button, setToolTip: tooltip];
-    CFRelease(tooltip as *const c_void);
 }
 
 /// Replace the detail icon for its normal/hover/active state and reuse the single-button
@@ -1304,6 +1263,9 @@ pub(super) unsafe fn relayout_footer(parent: *mut AnyObject, width: f64) {
     *super::SEARCH_FIELD.lock().unwrap() = None;
     build_footer(parent, width);
     super::detail::build_picker_search_field();
+    // The freshly built footer starts collapsed; re-apply the live state so a width change
+    // during an expanded search still puts the star at the trailing edge and hides the toggle.
+    super::detail::apply_search_visibility();
     let total = CLIP_HISTORY.lock().unwrap().len();
     refresh_footer_count(total);
     super::drag::raise_drag_surface(parent);
@@ -1427,7 +1389,7 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
     *crate::clipboard::SEARCH_TOGGLE_BUTTON.lock().unwrap() = Some(ObjPtr::new(search_button));
     let star_button = icon_button(
         "star",
-        FOOTER_PAD_X + 28.0 + 6.0,
+        footer_favorites_button_x(false, w),
         sel!(toggleFavoritesPage:),
         "clipboard.favorites_button",
     );

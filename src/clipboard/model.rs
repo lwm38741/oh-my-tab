@@ -512,16 +512,12 @@ pub(super) fn picker_drag_band_frame() -> NSRect {
     NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PICKER_W, TOP_PAD_Y))
 }
 
-/// Reserve enough height for the complete options menu below the header, including clear-all
-/// when enabled, so an empty or short history cannot clip its final actions.
+/// The picker's floor: a full window containing three same-group records, including the first
+/// group's header, plus the footer. The retired options popover used to raise this floor to fit
+/// its menu; with the popover gone the floor is the documented `PICKER_MIN_HEIGHT` again, so a
+/// short or empty history is not made taller to reserve room for a menu that can never open.
 pub(super) fn picker_min_height() -> f64 {
-    let menu_min = POPOVER_TOP
-        + super::detail::filter_popover_fixed_h()
-        + (CLIP_FILTER_ROWS.len() + 3) as f64 * POPOVER_MIN_ROW_H
-        + POPOVER_BOTTOM_INSET;
-    (header_strip_h() + GROUP_H + ROW_H * 3.0 + FOOTER_H + PAD_Y)
-        .max(PICKER_MIN_HEIGHT)
-        .max(menu_min)
+    (header_strip_h() + GROUP_H + ROW_H * 3.0 + FOOTER_H + PAD_Y).max(PICKER_MIN_HEIGHT)
 }
 
 /// The row list's top offset INSIDE the document: just the gap to the header strip (the strip is no

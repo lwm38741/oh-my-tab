@@ -54,40 +54,11 @@ pub(super) fn picker_list_width() -> f64 {
 }
 
 /// Reflow chrome from the live panel geometry; row layout uses its own list width.
+///
+/// The top bar is gone: the search field belongs to the footer, so this function must not
+/// frame it from the retired header geometry (doing so moved the live field to the panel's top
+/// and resized an ancestor view instead). The footer rebuild owns the field's frame.
 unsafe fn layout_picker_chrome(size: NSSize) {
-    let (search, pause, options, _pin, close) = picker_header_frames_for(size.width);
-    let strip_view = (*PICKER_HEADER_STRIP.lock().unwrap()).map_or(std::ptr::null_mut(), |s| s.0);
-    for (view, frame) in [
-        (*SEARCH_FIELD_SURFACE.lock().unwrap(), search),
-        (*SEARCH_FIELD.lock().unwrap(), search),
-        (*PICKER_PAUSE_BUTTON.lock().unwrap(), pause),
-        (*PICKER_OPTIONS_ORB.lock().unwrap(), options),
-        (*PICKER_CLOSE_BUTTON.lock().unwrap(), close),
-    ] {
-        if let Some(view) = view {
-            // Header controls are wrapped in NSGlassEffectView shells: the
-            // strip-level frame belongs to the shell directly under the strip,
-            // while the control keeps filling its container.
-            let mut shell = view.0;
-            loop {
-                let sup: *mut AnyObject = msg_send![shell, superview];
-                if sup.is_null() || sup == strip_view {
-                    break;
-                }
-                shell = sup;
-            }
-            if shell != view.0 {
-                let _: () = msg_send![
-                    view.0,
-                    setFrame: NSRect::new(NSPoint::new(0.0, 0.0), frame.size)
-                ];
-            }
-            let _: () = msg_send![shell, setFrame: frame];
-        }
-    }
-    if let Some(clear) = *SEARCH_CLEAR_BUTTON.lock().unwrap() {
-        let _: () = msg_send![clear.0, setFrameOrigin: NSPoint::new(search.origin.x + search.size.width - SEARCH_PAD_IN - SEARCH_CLEAR_W - SEARCH_TRAILING_INSET, search.origin.y + (SEARCH_H - ACTION_H) / 2.0)];
-    }
     if let Some(strip) = *PICKER_HEADER_STRIP.lock().unwrap() {
         let _: () = msg_send![strip.0, setFrame: NSRect::new(NSPoint::new(0.0, size.height - header_strip_h()), NSSize::new(size.width, header_strip_h()))];
     }

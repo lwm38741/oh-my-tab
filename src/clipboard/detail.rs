@@ -1066,6 +1066,20 @@ pub(super) unsafe fn apply_search_visibility() {
     if let Some(count) = *FOOTER_COUNT.lock().unwrap() {
         let _: () = msg_send![count.0, setHidden: expanded];
     }
+    // The expanded field fills the footer's left side, so the favorites star moves to the
+    // trailing edge instead of being covered by the field. Collapsed, it returns to the left
+    // cluster next to the search icon.
+    if let (Some(star), Some(footer)) = (
+        *FAVORITES_BUTTON.lock().unwrap(),
+        *super::text_style::FOOTER_VIEW.lock().unwrap(),
+    ) {
+        let bounds: NSRect = msg_send![footer.0, bounds];
+        let x = super::text_style::footer_favorites_button_x(expanded, bounds.size.width);
+        let _: () = msg_send![
+            star.0,
+            setFrameOrigin: NSPoint::new(x, (FOOTER_H - 28.0) / 2.0)
+        ];
+    }
     if !expanded {
         if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
             let empty = make_nsstring("");
