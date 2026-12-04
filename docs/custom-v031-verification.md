@@ -222,18 +222,30 @@ Cargo 版本保持 `0.3.1`（与 `release_doc/0.3.1.md` 一致）。本机只提
 
 ## 5. GitHub Actions 与安装证据
 
-待补（推送、运行链接、构建 SHA、`shasum -a 256` 对照、`/Applications` 安装与启动核验）。
-运行环境限制：本会话无法将构建产物写入 `/Applications`，也未在本机取得可用的
-Screen Recording/Accessibility 会话，因此运行截图与鼠标/剪贴板实测需由后续执行者补齐。
+- Fork: `https://github.com/lwm38741/oh-my-tab`，分支 `custom-v0.3.1`。
+- 构建提交: `fc29e75` (`feat: trim 0.3.2 ports and rework the clipboard picker`)。
+- Actions: `build-macos` run 47314513731，`macos-15` / arm64，`cargo test --workspace` 与
+  `./scripts/bundle.sh` 均通过（3m25s）。链接：
+  `https://github.com/lwm38741/oh-my-tab/actions/runs/47314513731`。
+- 原始 ZIP 留存: `docs/artifacts/Oh-My-Tab-ci.zip`
+  - `shasum -a 256` = `44d8f2e06d72650596438afab3a823f2ef2979368f52f87a14563795274655c8`
+  - 解压后 `Contents/MacOS/oh-my-tab` = `d247fe35b1544f156118f3a6f141b46b8fd6b5787134057f4e511b46763959dd`
+  - `file`: Mach-O 64-bit executable arm64；`lipo -info`: arm64；
+    `Contents/PlugIns` 不存在（无 `.appex`）。
+- `/Applications` 检查: `/Applications/Oh-My-Tab.app` 已存在（0.3.1，二进制
+  `0e1bda58…00589`），`/Applications/Oh My Tab.app` 不存在。替换副本已备份到
+  `/tmp/omt-app-backup-20261204-182653/Oh-My-Tab.app`（回滚：将该副本 `ditto` 回
+  `/Applications/Oh-My-Tab.app`）。
+- 安装未完成: 当前会话为 workspace-write 沙箱，写入 `/Applications` 被系统策略拒绝
+  (`Operation not permitted`)，现有安装保持原 0.3.1 未变。因此本机二进制与 CI ZIP 内
+  二进制的 SHA-256 尚不一致，启动/鼠标/剪贴板实测无法在本会话完成。
 
 ## 6. 未决项
 
-1. 推送 `custom-v0.3.1`、启用 fork 的 Actions、下载原始 ZIP 到
-   `docs/artifacts/Oh-My-Tab-ci.zip`，并记录运行链接/构建 SHA/SHA-256 对照。
-2. 安装 `/Applications/Oh-My-Tab.app`，核查两个候选路径、备份与回滚路径。
-3. 采集 `docs/screenshots/picker-default.png`、`picker-search.png`、`picker-favorites.png`、
+1. 在可写 `/Applications` 的会话中安装 `docs/artifacts/Oh-My-Tab-ci.zip`，核对安装后二进制
+   SHA-256 与 `d247fe35…` 一致，并完成首次启动。
+2. 采集 `docs/screenshots/picker-default.png`、`picker-search.png`、`picker-favorites.png`、
    `settings-sidebar.png`；生图/改图由用户完成。
-4. 本机鼠标卡顿专项（独立 runloop 枚举、重建限流、指针/侧键响应）与剪辑板实测。
-5. 访达扩展相关的 dev 脚本 `scripts/lib/finder-*` 仍保留为开发辅助（不再参与打包）；
-   若要求仓库零残留，可连同 `scripts/dev-restart.sh` 的 Finder 分支一并删除。
-
+3. 本机鼠标卡顿专项（独立 runloop 枚举、重建限流、指针/侧键响应）与剪贴板实测。
+4. 访达扩展的开发辅助脚本 `scripts/lib/finder-*` 仍在（不参与打包）；若要仓库零残留，
+   连同 `scripts/dev-restart.sh` 的 Finder 分支一并删除。
