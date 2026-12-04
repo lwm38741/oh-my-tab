@@ -55,12 +55,6 @@ const SITES: &[Site] = &[
         runner: "--smoke-settings-layout",
     },
     Site {
-        id: "LT1-A07b",
-        content_state: "update-prompt-stage-button-title",
-        source: "updater.rs:make_custom_update_found_window",
-        runner: "--smoke-update-prompts",
-    },
-    Site {
         id: "LT1-A07c",
         content_state: "onboarding-action-button-title",
         source: "settings/widgets.rs:configure_settings_button_wrapping",
@@ -219,7 +213,6 @@ mod tests {
                 "overlay.rs" => include_str!("overlay.rs"),
                 "overlay/cards.rs" => include_str!("overlay/cards.rs"),
                 "menu.rs" => include_str!("menu.rs"),
-                "updater.rs" => include_str!("updater.rs"),
                 unknown => panic!("{} has unknown source file: {unknown}", site.id),
             };
             assert!(

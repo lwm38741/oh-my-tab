@@ -580,14 +580,11 @@ pub(super) fn notify_storage_failure_once() {
         return;
     }
     log_info!(
-        "[clip] storage failure notification posted (state={}, reason={})",
+        "[clip] storage failure notification posted (state={}, reason={}): {} - {}",
         storage::state_label(),
-        storage::reason_label()
-    );
-    crate::update_notice::post_local_notice(
-        crate::update_notice::ID_CLIPBOARD_STORAGE,
-        &unavailable_notification_title(),
-        &body,
+        storage::reason_label(),
+        unavailable_notification_title(),
+        body,
     );
 }
 
@@ -1934,23 +1931,15 @@ unsafe fn set_search_clear_button_visible(visible: bool) {
     }
 }
 
-/// The footer's search icon (or Cmd+F): expand or collapse the footer search field in place.
+/// Cmd+F: focus the always-visible footer search field directly.
 pub(super) extern "C" fn toggle_picker_search(_self: *mut c_void, _cmd: Sel, _sender: *mut c_void) {
     callback_guard::void("toggle_picker_search", || {
-        let expand = !crate::clipboard::search_expanded();
-        crate::clipboard::set_search_expanded(expand);
-        unsafe { super::detail::apply_search_visibility() };
-        if expand {
-            unsafe {
-                if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
-                    if let Some(window) = *PICKER_WINDOW.lock().unwrap() {
-                        let _: bool = msg_send![window.0, makeFirstResponder: field.0];
-                    }
+        unsafe {
+            if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
+                if let Some(window) = *PICKER_WINDOW.lock().unwrap() {
+                    let _: bool = msg_send![window.0, makeFirstResponder: field.0];
                 }
             }
-        } else {
-            clear_search();
-            unsafe { rebuild_rows() };
         }
     });
 }

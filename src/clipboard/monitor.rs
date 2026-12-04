@@ -265,17 +265,9 @@ fn copy_exclusion(
     crate::clipboard::FrontmostSource,
     Option<crate::app_identity::AppIdentity>,
 ) {
-    // Clone the short list rather than hold the CONFIG read guard across Objective-C calls.
-    let list = CONFIG
-        .read()
-        .map(|c| c.clipboard.excluded_apps.clone())
-        .unwrap_or_default();
-    // ONE lookup. The verdict and the recorded identity are built from the same application
-    // object, so they cannot describe different applications when the process quits in between.
+    // Excluded-applications filtering was removed; record copies from all apps normally.
     let (source, identity) = resolve_frontmost_source(front_pid);
-    let declared = unsafe { declared_source_bundle_id() };
-    let verdict = crate::clipboard::exclusion_decision(&list, &source, declared.as_deref());
-    (verdict, source, identity)
+    (crate::clipboard::ExclusionVerdict::Record, source, identity)
 }
 
 /// One `NSRunningApplication` lookup, turned into the enum the decision table needs.

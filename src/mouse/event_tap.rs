@@ -14,7 +14,6 @@ use crate::event_tap::{
     K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS, K_CG_SESSION_EVENT_TAP, SYNTHETIC_MARKER,
 };
 use crate::mouse::device;
-use crate::mouse::keysim;
 use crate::mouse::resolve;
 use crate::mouse::scrolling::compute_delta;
 use crate::{log_debug, log_info};
@@ -189,102 +188,6 @@ unsafe fn mouse_event_tap_callback_inner(
             event
         }
     } else {
-        let button = CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER);
-        // Button mappings: only middle/side buttons (>= 2) take part; left (0)/right (1)
-        // are never bound so the user can't lock themselves out of clicking. Skipped while
-        // recording.
-        if button >= 2 && !RECORDING.load(Ordering::Relaxed) {
-            let dev_key = device::device_from_cgevent(event);
-            let resolved = resolve::resolve(dev_key);
-            // The device profile's mappings master switch: when off, behave as unbound
-            // (events pass through).
-            if !resolved.button_mappings_enabled {
-                return event;
-            }
-            if let Some(desc) = resolved.button_mappings.get(&button.to_string()) {
-                // Dispatch by binding type: shortcut -> synthesized keys; system action ->
-                // Dock private notification; none -> swallow without action. Both directions
-                // swallow the original event (the app never sees the raw side-button click).
-                match crate::mouse::shortcut::parse_binding(desc) {
-                    Ok(crate::mouse::shortcut::Binding::Key(sc)) => match event_type {
-                        K_CG_EVENT_OTHER_MOUSE_DOWN => {
-                            if keysim::queue_button_mapping(
-                                button as u32,
-                                true,
-                                sc.keycode,
-                                sc.flags,
-                                desc,
-                            ) {
-                                if STOP_REQUESTED.load(Ordering::SeqCst) {
-                                    keysim::release_all_queued();
-                                }
-                                return std::ptr::null_mut();
-                            }
-                            return event;
-                        }
-                        K_CG_EVENT_OTHER_MOUSE_UP => {
-                            if keysim::queue_button_mapping(
-                                button as u32,
-                                false,
-                                sc.keycode,
-                                sc.flags,
-                                desc,
-                            ) {
-                                if STOP_REQUESTED.load(Ordering::SeqCst) {
-                                    keysim::release_all_queued();
-                                }
-                                return std::ptr::null_mut();
-                            }
-                            return event;
-                        }
-                        _ => {}
-                    },
-                    Ok(crate::mouse::shortcut::Binding::System(notif)) => {
-                        // System actions fire once on press (Dock notifications toggle);
-                        // the release is only swallowed.
-                        if keysim::queue_system_action(
-                            button as u32,
-                            event_type == K_CG_EVENT_OTHER_MOUSE_DOWN,
-                            notif,
-                        ) {
-                            if STOP_REQUESTED.load(Ordering::SeqCst) {
-                                keysim::clear_system_button_states();
-                            }
-                            return std::ptr::null_mut();
-                        }
-                        return event;
-                    }
-                    Ok(crate::mouse::shortcut::Binding::Switcher) => {
-                        // Open the switcher (two-phase): press opens the overlay, release
-                        // commits -- same semantics as holding Cmd+Tab (selection while
-                        // held, commit on release).
-                        if event_type == K_CG_EVENT_OTHER_MOUSE_DOWN {
-                            log_debug!(
-                                "[mouse] switcher source event: button={} phase=down",
-                                button
-                            );
-                            crate::enqueue_global_event(
-                                crate::event_monitor::GlobalEvent::CmdTabPressed,
-                            );
-                        } else if event_type == K_CG_EVENT_OTHER_MOUSE_UP {
-                            log_debug!("[mouse] switcher source event: button={} phase=up", button);
-                            crate::enqueue_global_event(
-                                crate::event_monitor::GlobalEvent::CmdReleased,
-                            );
-                        }
-                        return std::ptr::null_mut();
-                    }
-                    Ok(crate::mouse::shortcut::Binding::None) => {
-                        // Explicit none: swallow, no action.
-                        return std::ptr::null_mut();
-                    }
-                    Err(_) => {
-                        // Mapping exists but failed to parse (hand-edited config): note it.
-                        log_info!("[mouse] button {}: unparseable binding {:?}", button, desc);
-                    }
-                }
-            }
-        }
         event
     }
 }
@@ -345,19 +248,12 @@ pub(crate) fn start() -> thread::JoinHandle<()> {
     // Start the post workers before installing the HID callback, so its first event never
     // needs to create a thread.
     let scroll_poster_ready = ensure_scroll_poster();
-    let key_poster_ready = keysim::ensure_key_poster();
-    if !scroll_poster_ready || !key_poster_ready {
-        log_info!("[mouse] failed to start one or more asynchronous event-post workers.");
+    if !scroll_poster_ready {
+        log_info!("[mouse] failed to start asynchronous scroll event-post worker.");
     }
 
-    // Listen mask: left/right/other button down/up + scroll wheel. Excludes mouseMoved.
-    let mask: CGEventMask = (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
-        | (1u64 << K_CG_EVENT_LEFT_MOUSE_UP)
-        | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
-        | (1u64 << K_CG_EVENT_RIGHT_MOUSE_UP)
-        | (1u64 << K_CG_EVENT_OTHER_MOUSE_DOWN)
-        | (1u64 << K_CG_EVENT_OTHER_MOUSE_UP)
-        | (1u64 << K_CG_EVENT_SCROLL_WHEEL);
+    // Listen mask: scroll wheel only (mouse button mappings removed).
+    let mask: CGEventMask = 1u64 << K_CG_EVENT_SCROLL_WHEEL;
 
     // Clear the stale stop flag before spawning; a subsequent stop() can no longer be overwritten
     // by the new thread starting late.

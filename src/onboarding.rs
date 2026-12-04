@@ -349,7 +349,7 @@ pub(crate) fn maybe_show_on_launch() -> bool {
         completed: completed(),
         forced,
         resume: resume_step.is_some(),
-        sparkle_update: crate::update_notice::just_updated_via_sparkle(),
+        sparkle_update: false,
         new_install,
         ax_granted,
         config_exists,

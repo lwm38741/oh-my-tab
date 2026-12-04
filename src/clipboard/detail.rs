@@ -1054,39 +1054,12 @@ pub(super) fn visible_selection_for_text(
     indices.iter().position(|&idx| idx == history_idx)
 }
 
-/// Apply the collapsed/expanded search state to the footer chrome.
+/// Keep the footer search field always visible and the star/gear buttons fixed in place.
 pub(super) unsafe fn apply_search_visibility() {
-    let expanded = crate::clipboard::search_expanded();
     if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
-        let _: () = msg_send![field.0, setHidden: !expanded];
+        let _: () = msg_send![field.0, setHidden: false];
     }
-    if let Some(button) = *SEARCH_TOGGLE_BUTTON.lock().unwrap() {
-        let _: () = msg_send![button.0, setHidden: expanded];
-    }
-    if let Some(count) = *FOOTER_COUNT.lock().unwrap() {
-        let _: () = msg_send![count.0, setHidden: expanded];
-    }
-    // The expanded field fills the footer's left side, so the favorites star moves to the
-    // trailing edge instead of being covered by the field. Collapsed, it returns to the left
-    // cluster next to the search icon.
-    if let (Some(star), Some(footer)) = (
-        *FAVORITES_BUTTON.lock().unwrap(),
-        *super::text_style::FOOTER_VIEW.lock().unwrap(),
-    ) {
-        let bounds: NSRect = msg_send![footer.0, bounds];
-        let x = super::text_style::footer_favorites_button_x(expanded, bounds.size.width);
-        let _: () = msg_send![
-            star.0,
-            setFrameOrigin: NSPoint::new(x, (FOOTER_H - 28.0) / 2.0)
-        ];
-    }
-    if !expanded {
-        if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
-            let empty = make_nsstring("");
-            let _: () = msg_send![field.0, setStringValue: empty];
-            CFRelease(empty as *const c_void);
-        }
-    }
+    refresh_favorites_button();
 }
 
 /// Repaint the footer star for the current page (solid accent on the favorites page).
@@ -1163,8 +1136,8 @@ pub(super) unsafe fn build_picker_search_field() {
     };
     let bounds: NSRect = msg_send![footer.0, bounds];
     let w = bounds.size.width;
-    let search_h = 30.0;
-    let width = (w - 60.0).max(80.0);
+    let search_h = 28.0;
+    let width = super::text_style::footer_search_field_width(w);
     let field: *mut AnyObject = msg_send![cls, alloc];
     let field: *mut AnyObject = msg_send![
         field,
@@ -1177,13 +1150,19 @@ pub(super) unsafe fn build_picker_search_field() {
     let _: () = msg_send![field, setSelectable: true];
     let _: () = msg_send![field, setBezeled: false];
     let _: () = msg_send![field, setDrawsBackground: true];
+    let _: () = msg_send![field, setWantsLayer: true];
+    let flayer: *mut AnyObject = msg_send![field, layer];
+    if !flayer.is_null() {
+        let _: () = msg_send![flayer, setCornerRadius: 8.0f64];
+        let _: () = msg_send![flayer, setMasksToBounds: true];
+    }
     let _: () = msg_send![field, setFocusRingType: 1u64];
     let font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: SEARCH_FONT_SIZE];
     let _: () = msg_send![field, setFont: font];
     let placeholder = make_nsstring(&t("clipboard.search_placeholder"));
     let _: () = msg_send![field, setPlaceholderString: placeholder];
     CFRelease(placeholder as *const c_void);
-    let _: () = msg_send![field, setHidden: true];
+    let _: () = msg_send![field, setHidden: false];
     let _: () = msg_send![field, setDelegate: observer()];
     let _: () = msg_send![footer.0, addSubview: field];
     *SEARCH_FIELD.lock().unwrap() = Some(ObjPtr::new(field));

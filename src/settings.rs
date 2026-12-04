@@ -1017,34 +1017,6 @@ pub(crate) unsafe fn make_shared_switch(
     switch
 }
 
-/// Manual update check: hand the request to Sparkle's standard update UI.
-pub(crate) extern "C" fn handle_check_for_updates(
-    _self: *mut c_void,
-    _cmd: Sel,
-    _sender: *mut c_void,
-) {
-    crate::callback_guard::void("handle_check_for_updates", || {
-        start_inline_update_check();
-    });
-}
-
-/// Shared entry of the inline check: used by both the About-page button and the update
-/// notification click.
-fn start_inline_update_check() {
-    // Enter the inline checking phase: switch the button and disable it, arming a timeout guard so
-    // the button recovers even if Sparkle never calls back.
-    crate::updater::begin_inline_check();
-    if !crate::updater::check_for_updates() {
-        // When Sparkle is unavailable, offer a retry and alert instead of leaving the button
-        // stuck on "Checking…".
-        crate::updater::set_check_button_status(&t("settings.btn_retry_update_check"), true);
-        show_alert(
-            &t("settings.update_unavailable_title"),
-            &t("settings.update_unavailable_message"),
-        );
-    }
-}
-
 /// The settings window pointer, or null when it has not been created (or was invalidated).
 ///
 /// Callers must not cache it: `invalidate_settings_window` releases the window, so a stale pointer
@@ -1210,7 +1182,6 @@ pub(crate) fn open_about_updates() {
             }
         });
     }
-    start_inline_update_check();
 }
 
 /// Bottom gap kept below the expanded inline update card, matching the padding the compact About

@@ -124,6 +124,13 @@ pub(crate) fn history_file_exists() -> bool {
     persist::history_file_path().exists()
 }
 
+/// Total history count and favorites count for the Settings -> Clipboard info card.
+pub(crate) fn history_counts() -> (usize, usize) {
+    let hist = CLIP_HISTORY.lock().unwrap();
+    let favs = hist.iter().filter(|e| e.pinned).count();
+    (hist.len(), favs)
+}
+
 /// The clipboard's storage state, for `--e2e-state` (see `storage.rs` for the three states).
 pub(crate) fn storage_state_label() -> &'static str {
     storage::state_label()
@@ -6564,14 +6571,22 @@ mod tests {
         // The retired options popover used to raise the floor to fit its menu (~408pt); with no
         // popover, a short or empty history is exactly the documented 280pt floor.
         assert_eq!(super::picker_min_height(), super::PICKER_MIN_HEIGHT);
-        // Collapsed search: the star is the second icon in the left cluster. Expanded: it moves to
-        // the trailing edge, clear of the 410pt field, instead of being covered by it.
+        // Always-visible search field (372pt) + fixed star (394pt) + fixed settings gear (430pt);
+        // expanding detail does not stretch the search field or move either button.
+        assert_eq!(
+            super::text_style::footer_search_field_width(PICKER_W),
+            372.0
+        );
+        assert_eq!(super::text_style::footer_search_field_width(960.0), 372.0);
         assert_eq!(
             super::text_style::footer_favorites_button_x(false, PICKER_W),
-            46.0
+            394.0
         );
-        let expanded_x = super::text_style::footer_favorites_button_x(true, PICKER_W);
-        assert_eq!(expanded_x, 430.0);
-        assert!(expanded_x + 28.0 <= PICKER_W - 12.0);
+        assert_eq!(
+            super::text_style::footer_favorites_button_x(true, 960.0),
+            394.0
+        );
+        assert_eq!(super::text_style::footer_settings_button_x(), 430.0);
+        assert!(super::text_style::footer_settings_button_x() + 28.0 <= PICKER_W - 12.0);
     }
 }

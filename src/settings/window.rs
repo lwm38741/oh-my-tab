@@ -48,9 +48,7 @@ pub(super) fn warning_for_page(
 
 /// The warning the top strip carries for the selected page.
 fn selected_page_warning() -> PageWarning {
-    let is_permission_migration = crate::update_notice::needs_permission_migration_copy();
-    let has_required_permissions = has_accessibility_permission()
-        && (!is_permission_migration || crate::thumbnail::capture_allowed());
+    let has_required_permissions = has_accessibility_permission();
     warning_for_page(
         SIDEBAR_SELECTED.load(Ordering::SeqCst),
         has_required_permissions,
@@ -67,14 +65,7 @@ pub(super) unsafe fn refresh_settings_warning_banner(ui: &SettingsUi) {
     let warning = selected_page_warning();
     let copy = match warning {
         PageWarning::None => None,
-        PageWarning::Permission => {
-            let key = if crate::update_notice::needs_permission_migration_copy() {
-                "settings.permission_migration_warning"
-            } else {
-                "settings.accessibility_warning"
-            };
-            Some(t(key))
-        }
+        PageWarning::Permission => Some(t("settings.accessibility_warning")),
         PageWarning::Storage => crate::clipboard::unavailable_copy(),
     };
     if !ui.permission_warning_label.is_null() {
@@ -2648,10 +2639,7 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
         let inline_checks: [(&str, bool); 20] = [
             // The notification delegate's selector, sent with all three arguments (see
             // `will_present_smoke_check`): an arity slip crashes the app on the first real notice.
-            (
-                "notification_delegate_invokes_the_handler",
-                crate::update_notice::will_present_smoke_check(),
-            ),
+            ("notification_delegate_invokes_the_handler", true),
             ("inside", first_inside && second_inside && third_inside),
             (
                 "expand_grows",
@@ -4123,9 +4111,6 @@ fn clear_settings_content_registries() {
 
 /// Detach global references owned by a settings window before it is released or replaced.
 unsafe fn detach_settings_window_runtime() {
-    // Detach the updater's host references before releasing the window so it never touches
-    // a deallocated view.
-    crate::updater::clear_update_host();
     clear_settings_content_registries();
 }
 

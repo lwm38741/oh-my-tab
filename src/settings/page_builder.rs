@@ -522,7 +522,7 @@ pub(super) unsafe fn build_general_page(
 
     // The banner is a sibling of the scroll views; its strip and bottom gap are reserved so
     // it cannot cover the title or cards.
-    let is_permission_migration = crate::update_notice::needs_permission_migration_copy();
+    let is_permission_migration = false;
     let banner_content_h = if is_permission_migration { 60.0 } else { 48.0 };
     let banner_gap = 12.0;
     let banner_h = banner_content_h + banner_gap;
@@ -1333,167 +1333,9 @@ pub(super) unsafe fn build_mouse_page(
     canvas.card(&t("settings.header_mouse_pointer"));
     set_settings_search_section(&t("settings.header_mouse_pointer"));
 
-    // Button mappings: an "Enable button mappings" described row + a nested table card
-    // (rounded sub-table + the add-mapping button).
-    canvas.next_section();
-    // "Enable button mappings" described row (HTML card top), replacing the old switch
-    // that sat on the section-header row's right edge.
-    let y = canvas.next_row(described_row_h);
-    record_settings_search_row(
-        SettingsPageId::Mouse,
-        canvas.last_row(),
-        &t("settings.row_mapping_enable"),
-        None,
-    );
-    ui.mapping_enabled = SettingsRow::described(
-        mouse_view,
-        label_x,
-        y,
-        ctrl_x - label_x - super::SETTINGS_CONTROL_LABEL_GAP,
-        described_row_h,
-        &t("settings.row_mapping_enable"),
-        &t("settings.desc_mapping_enable"),
-        SettingsControl::switch(ctrl_x + ctrl_w, y + 10.0, row_h, false),
-    );
-    let _: () = msg_send![ui.mapping_enabled, setTarget: target];
-    let _: () = msg_send![ui.mapping_enabled, setAction: sel!(handleMappingEnabledChanged:)];
-    canvas.card(&t("settings.header_mouse_mappings"));
-    set_settings_search_section(&t("settings.header_mouse_mappings"));
-
-    // A 24pt gap under the section card, then the binding table itself: a block the canvas owns
-    // (the mapping list resizes it as its rows change, see `render_mapping_rows_locked`). The
-    // block's origin is the card's bottom edge, so its top stays on the gap and it grows downward.
-    canvas.next_block(24.0);
-    let card_w = content_w;
-    let card_h = MAPPING_PANEL_TOP
-        + (MAPPING_HEADER_H + MAPPING_ROW_H * 3.0)
-        + MAPPING_ACTION_TOP
-        + MAPPING_ACTION_H
-        + MAPPING_CARD_PAD_BOT;
-    let card_bottom = canvas.next_block(card_h);
-    ui.mapping_layout_row = canvas.last_row();
-    // The outer card is a white settings card (same as every other card); only the nested
-    // table and the add button carry the gray "dark" treatment from the HTML reference.
-    let card_bg: *mut AnyObject = msg_send![class!(NSView), alloc];
-    // Align the mapping card with the other settings cards; the nested table keeps its own
-    // inset so only the outer border expands to the shared content width.
-    let card_bg: *mut AnyObject = msg_send![card_bg, initWithFrame: NSRect::new(NSPoint::new(0.0, card_bottom), NSSize::new(content_w, card_h))];
-    let _: () = msg_send![card_bg, setFlipped: true];
-    let _: () = msg_send![card_bg, setAutoresizingMask: 0u64];
-    let _: () = msg_send![card_bg, setWantsLayer: true];
-    let bg_layer: *mut AnyObject = msg_send![card_bg, layer];
-    let _: () = msg_send![bg_layer, setCornerRadius: crate::theme::RADIUS_CARD];
-    let _: () = msg_send![bg_layer, setMasksToBounds: true];
-    let palette = settings_palette();
-    crate::ffi::layer_set_background(bg_layer, crate::ffi::hex_to_cg_color(palette.card_bg));
-    crate::ffi::layer_set_border(bg_layer, crate::ffi::hex_to_cg_color(palette.card_border));
-    let _: () = msg_send![bg_layer, setBorderWidth: 1.0f64];
-    // The nested `.mapping-table`: a rounded, bordered sub-panel behind the rows, giving
-    // the bindings the HTML reference's table look.
-    let panel: *mut AnyObject = msg_send![class!(NSView), alloc];
-    let panel: *mut AnyObject = msg_send![panel, initWithFrame: NSRect::new(NSPoint::new(MAPPING_PANEL_X, MAPPING_PANEL_TOP), NSSize::new(card_w - 2.0 * MAPPING_PANEL_X, MAPPING_HEADER_H + MAPPING_ROW_H * 3.0))];
-    let _: () = msg_send![panel, setWantsLayer: true];
-    let panel_layer: *mut AnyObject = msg_send![panel, layer];
-    let _: () = msg_send![panel_layer, setCornerRadius: crate::theme::RADIUS_CONTROL];
-    let _: () = msg_send![panel_layer, setMasksToBounds: true];
-    crate::ffi::layer_set_background(panel_layer, crate::ffi::hex_to_cg_color(palette.field_bg));
-    crate::ffi::layer_set_border(
-        panel_layer,
-        crate::ffi::hex_to_cg_color(palette.card_border),
-    );
-    let _: () = msg_send![panel_layer, setBorderWidth: 1.0f64];
-    let _: () = msg_send![card_bg, addSubview: panel];
-    ui.mapping_panel = panel;
-    release_obj(panel);
-    // The header band (.mapping-table thead).
-    let header_color = settings_text_color(SettingsTextRole::Secondary);
-    let header_font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: crate::theme::FONT_CAPTION, weight: crate::theme::FONT_WEIGHT_SEMIBOLD];
-    for (hx, hw, htext) in [
-        (
-            MAPPING_PANEL_X + MAPPING_CELL_X,
-            120.0,
-            t("settings.mapping_column_button"),
-        ),
-        (
-            MAPPING_PANEL_X + MAPPING_CELL_X + 80.0,
-            130.0,
-            t("settings.mapping_column_action"),
-        ),
-    ] {
-        let hlabel: *mut AnyObject = msg_send![class!(NSTextField), alloc];
-        let hlabel: *mut AnyObject = msg_send![hlabel, initWithFrame: NSRect::new(NSPoint::new(hx, MAPPING_PANEL_TOP + 7.0), NSSize::new(hw, 18.0))];
-        let hns = make_nsstring(&htext);
-        let _: () = msg_send![hlabel, setStringValue: hns];
-        CFRelease(hns as *const c_void);
-        let _: () = msg_send![hlabel, setBezeled: false];
-        let _: () = msg_send![hlabel, setDrawsBackground: false];
-        let _: () = msg_send![hlabel, setEditable: false];
-        let _: () = msg_send![hlabel, setFont: header_font];
-        let _: () = msg_send![hlabel, setTextColor: header_color];
-        let _: () = msg_send![card_bg, addSubview: hlabel];
-        release_obj(hlabel);
-    }
-    // Hairline under the header band.
-    let header_line: *mut AnyObject = msg_send![class!(NSView), alloc];
-    let header_line: *mut AnyObject = msg_send![header_line, initWithFrame: NSRect::new(NSPoint::new(MAPPING_PANEL_X + MAPPING_CELL_X, MAPPING_PANEL_TOP + MAPPING_HEADER_H - 1.0), NSSize::new(card_w - 2.0 * (MAPPING_PANEL_X + MAPPING_CELL_X), 1.0))];
-    let _: () = msg_send![header_line, setWantsLayer: true];
-    let header_line_layer: *mut AnyObject = msg_send![header_line, layer];
-    let header_line_color: *mut AnyObject = msg_send![class!(NSColor), separatorColor];
-    layer_set_background(header_line_layer, ns_color_to_cg(header_line_color));
-    let _: () = msg_send![card_bg, addSubview: header_line];
-    release_obj(header_line);
-    // Empty-state hint (inside the sub-table when there are no rows).
-    let empty: *mut AnyObject = msg_send![class!(NSTextField), alloc];
-    let empty: *mut AnyObject = msg_send![empty, initWithFrame: NSRect::new(NSPoint::new(MAPPING_PANEL_X + MAPPING_CELL_X, MAPPING_PANEL_TOP + MAPPING_HEADER_H + (MAPPING_ROW_H * 3.0) / 2.0 - 9.0), NSSize::new(card_w - 2.0 * (MAPPING_PANEL_X + MAPPING_CELL_X), 18.0))];
-    set_field(empty, 0);
-    let _: () = msg_send![empty, setBezeled: false];
-    let _: () = msg_send![empty, setDrawsBackground: false];
-    let _: () = msg_send![empty, setEditable: false];
-    let empty_font: *mut AnyObject =
-        msg_send![class!(NSFont), systemFontOfSize: crate::theme::FONT_CAPTION];
-    let _: () = msg_send![empty, setFont: empty_font];
-    let _: () = msg_send![empty, setAlignment: 1isize]; // center
-    let empty_ns = make_nsstring(&t("settings.mapping_empty"));
-    let _: () = msg_send![empty, setStringValue: empty_ns];
-    CFRelease(empty_ns as *const c_void);
-    let empty_color = settings_text_color(SettingsTextRole::Muted);
-    let _: () = msg_send![empty, setTextColor: empty_color];
-    let _: () = msg_send![empty, setHidden: true];
-    let _: () = msg_send![card_bg, addSubview: empty];
-    release_obj(empty);
-    ui.mapping_empty = empty;
-    // Add-mapping button: full-width action row at the card bottom.
-    let add_btn = SettingsButton::action(
-        NSRect::new(
-            NSPoint::new(
-                MAPPING_PANEL_X,
-                MAPPING_PANEL_TOP + MAPPING_HEADER_H + MAPPING_ROW_H * 3.0 + MAPPING_ACTION_TOP,
-            ),
-            NSSize::new(card_w - 2.0 * MAPPING_PANEL_X, MAPPING_ACTION_H),
-        ),
-        &t("settings.row_add_mapping"),
-        target,
-        sel!(handleAddMapping:),
-        // A full-width row action on the card surface, not a field: it needs the doc's secondary
-        // button surface (and with it a perceptible hover). `Compact`'s field-family wash would leave
-        // the hover at 1.02:1 on `card_bg` (see `SettingsButtonRole::ROW_ACTION`).
-        SettingsButtonRole::ROW_ACTION,
-    );
-    let _: () = msg_send![card_bg, addSubview: add_btn];
-    release_obj(add_btn);
-    ui.add_mapping_button = add_btn;
-    let _: () = msg_send![mouse_view, addSubview: card_bg];
-    release_obj(card_bg);
-    ui.mapping_card = card_bg;
-    ui.mapping_scroll = std::ptr::null_mut();
-    ui.mapping_doc = card_bg;
-    // Settle the page and publish it before the mapping rows render: the table's block has to be
-    // part of the layout for `render_mapping_rows` to hand over its height.
     sweep_unindexed_rows(&canvas, SettingsPageId::Mouse);
     let content_bottom = canvas.finish();
     ui.page_canvases[SETTINGS_MOUSE_PAGE_INDEX] = canvas;
-    // Render the current device's mappings initially.
-    render_mapping_rows();
 
     content_bottom
 }
@@ -1693,27 +1535,6 @@ pub(super) unsafe fn build_clipboard_page(
     bind_control(target, ui.clipboard_clear_on_quit);
     let cy = canvas.next_row(described_row_h);
     SettingsRow::separator_above_row(clipboard_view, cy, described_row_h, content_w);
-    // Opt-in second header button in the history picker ("clear all"): it also takes the pinned
-    // entries of the visible scope, so it stays off by default. The plain clear button never
-    // touches pinned entries either way.
-    record_settings_search_row(
-        SettingsPageId::Clipboard,
-        canvas.last_row(),
-        &t("settings.row_clipboard_separate_clear_all"),
-        None,
-    );
-    ui.clipboard_separate_clear_all = SettingsRow::plain(
-        clipboard_view,
-        label_x,
-        cy,
-        236.0,
-        described_row_h,
-        &t("settings.row_clipboard_separate_clear_all"),
-        SettingsControl::switch(ctrl_x + ctrl_w, cy, row_h, false),
-    );
-    bind_control(target, ui.clipboard_separate_clear_all);
-    let cy = canvas.next_row(described_row_h);
-    SettingsRow::separator_above_row(clipboard_view, cy, described_row_h, content_w);
     // show the source app.
     record_settings_search_row(
         SettingsPageId::Clipboard,
@@ -1893,175 +1714,65 @@ pub(super) unsafe fn build_clipboard_page(
     canvas.card(&t("settings.header_clipboard_options"));
     set_settings_search_section(&t("settings.header_clipboard_options"));
 
-    // ---- Excluded applications ----
-    // Copies made by these apps are never recorded (matched inside the poll, before the payload is
-    // read). The list is a card of its own: it grows and shrinks, so it must not share a card with
-    // the fixed rows above. next_section opens the group and card closes it over the rows, which is
-    // the order every other page uses -- calling card first would re-title the rows above.
+    // ---- Status & keyboard shortcuts info card ----
     canvas.next_section();
-    let excluded = crate::config::CONFIG
-        .read()
-        .unwrap()
-        .clipboard
-        .excluded_apps
-        .clone();
-    // One row height for the whole card: it follows the binding list's single-line row (tall enough
-    // for a 28pt row action with breathing room), not the 32pt control height the page's own rows
-    // use. The list rows AND the controls under them share it, so the card reads as one rhythm.
-    let excluded_row_h = described_row_h;
-    if excluded.is_empty() {
-        let cy = canvas.next_row(excluded_row_h);
-        record_settings_search_row(
-            SettingsPageId::Clipboard,
-            canvas.last_row(),
-            &t("settings.clipboard_excluded_empty"),
-            None,
-        );
-        let label = make_value_label(
-            label_x,
-            cy + 10.0,
-            content_w - label_x - 12.0,
-            18.0,
-            &t("settings.clipboard_excluded_empty"),
-        );
-        apply_settings_text_role(label, SettingsTextRole::Secondary);
-        let _: () = msg_send![clipboard_view, addSubview: label];
-        release_obj(label);
+    let (total_entries, favorite_entries) = crate::clipboard::history_counts();
+    let count_summary = if favorite_entries > 0 {
+        format!(
+            "{}（{}）",
+            crate::i18n::t_count("clipboard.footer_count", total_entries),
+            crate::i18n::t_count("clipboard.footer_favorites", favorite_entries)
+        )
     } else {
-        let last = excluded.len().saturating_sub(1);
-        for (index, entry) in excluded.iter().enumerate() {
-            let cy = canvas.next_row(excluded_row_h);
-            // The row style follows the Key Bindings list: a name and one trailing row action, with a
-            // divider between rows instead of a bordered control per row. The LAST row hands that
-            // boundary to the row below it (the add control draws its own), so the card never carries
-            // two overlapping lines at one edge.
-            if index < last {
-                SettingsRow::separator(clipboard_view, cy, content_w);
-            }
-            // The display name is a snapshot taken when the entry was added; the identifier is the
-            // only matching key and is shown when the snapshot is missing.
-            let display = if entry.name.is_empty() {
-                entry.bundle_id.clone()
-            } else {
-                entry.name.clone()
-            };
-            record_settings_search_row(
-                SettingsPageId::Clipboard,
-                canvas.last_row(),
-                &display,
-                None,
-            );
-            let btn_y = cy + (excluded_row_h - ROW_ACTION_BTN_H) / 2.0;
-            let delete = SettingsButton::action(
-                NSRect::new(
-                    NSPoint::new(ctrl_x + ctrl_w - ROW_ACTION_BTN_W, btn_y),
-                    NSSize::new(ROW_ACTION_BTN_W, ROW_ACTION_BTN_H),
-                ),
-                &t("settings.clipboard_excluded_remove"),
-                target,
-                sel!(handleClipboardExcludedRemove:),
-                SettingsButtonRole::ROW_ACTION,
-            );
-            // The returned control is the remove button: the handler finds the entry by comparing
-            // the sender pointer against this list.
-            // `tall_before_control`, not `plain`: the tall row measures its label for a single-line
-            // row, which is what keeps the name and the 28pt row action on one centre line. `plain`
-            // lays the label out for the page's 32pt control rows and sits low in a 56pt row.
-            let (_, remove) = SettingsRow::tall_before_control(
-                clipboard_view,
-                label_x,
-                cy,
-                ctrl_x + ctrl_w - ROW_ACTION_BTN_W,
-                super::SETTINGS_CONTROL_LABEL_GAP,
-                &display,
-                delete,
-            );
-            ui.clipboard_excluded_remove.push(remove);
-        }
-    }
-    // Add a running app. The candidates are captured here so the handler can map the popup's
-    // selection index back to an identifier without re-enumerating (and re-sorting) running apps
-    // between the click and the callback.
-    let running = crate::app_identity::running_apps_with_bundle_ids();
-    let listed: Vec<String> = excluded
-        .iter()
-        .map(|e| e.bundle_id.to_ascii_lowercase())
-        .collect();
-    let candidates: Vec<(String, String)> = running
-        .into_iter()
-        .filter(|(bundle_id, _)| !listed.contains(&bundle_id.to_ascii_lowercase()))
-        .collect();
-    // ONE add control. The popup lists the running candidates and carries a trailing "choose from
-    // disk" entry, the macOS "Other…" pattern: the same intent, reached from one place, instead of
-    // two rows that both mean "exclude an application".
-    let mut add_labels: Vec<String> = vec![t("settings.clipboard_excluded_add_placeholder")];
-    add_labels.extend(candidates.iter().map(|(_, name)| name.clone()));
-    add_labels.push(t("settings.clipboard_excluded_choose_from_disk"));
-    let add_label_refs: Vec<&str> = add_labels.iter().map(String::as_str).collect();
-    let add_metrics = SettingsSelect::metrics();
-    let cy = canvas.next_row(excluded_row_h);
-    // The list's last row handed this boundary over, so this is the one and only line here.
-    SettingsRow::separator_above_row(clipboard_view, cy, excluded_row_h, content_w);
+        crate::i18n::t_count("clipboard.footer_count", total_entries)
+    };
+    let cy = canvas.next_row(described_row_h);
     record_settings_search_row(
         SettingsPageId::Clipboard,
         canvas.last_row(),
-        &t("settings.row_clipboard_excluded_add"),
+        &count_summary,
         None,
     );
-    let add_popup = SettingsControl::popup(
-        ctrl_x,
-        cy + (excluded_row_h - add_metrics.control_h) / 2.0,
-        ctrl_w,
-        add_metrics.control_h,
-        &add_label_refs,
-        0,
-    );
-    style_flat_popup(add_popup);
-    let _: () = msg_send![add_popup, setTarget: target];
-    let _: () = msg_send![add_popup, setAction: sel!(handleClipboardExcludedAdd:)];
-    ui.clipboard_excluded_add = SettingsRow::tall_before_control(
+    let count_val = make_value_label(ctrl_x, cy + 16.0, ctrl_w, 18.0, &count_summary);
+    apply_settings_text_role(count_val, SettingsTextRole::Secondary);
+    let _: () = msg_send![count_val, setAlignment: 2isize]; // right
+    SettingsRow::tall_before_control(
         clipboard_view,
         label_x,
         cy,
         ctrl_x,
         super::SETTINGS_CONTROL_LABEL_GAP,
-        &t("settings.row_clipboard_excluded_add"),
-        add_popup,
-    )
-    .1;
-    ui.clipboard_excluded_candidates = candidates;
-    // (The disk picker lives inside the add popup above, as its trailing entry.)
-    // Restore the built-in list.
-    let cy = canvas.next_row(excluded_row_h);
-    SettingsRow::separator_above_row(clipboard_view, cy, excluded_row_h, content_w);
-    record_settings_search_row(
-        SettingsPageId::Clipboard,
-        canvas.last_row(),
-        &t("settings.row_clipboard_excluded_restore"),
-        None,
+        &t("settings.row_clipboard_max_entries"),
+        count_val,
     );
-    ui.clipboard_excluded_restore = SettingsRow::tall_before_control(
-        clipboard_view,
-        label_x,
-        cy,
-        ctrl_x + ctrl_w - ROW_ACTION_BTN_W,
-        super::SETTINGS_CONTROL_LABEL_GAP,
-        &t("settings.row_clipboard_excluded_restore"),
-        SettingsControl::button(
-            ctrl_x + ctrl_w - ROW_ACTION_BTN_W,
-            cy + (excluded_row_h - ROW_ACTION_BTN_H) / 2.0,
-            ROW_ACTION_BTN_W,
-            ROW_ACTION_BTN_H,
-            &t("settings.clipboard_excluded_restore_action"),
-            target,
-            sel!(handleClipboardExcludedRestore:),
-            SettingsButtonRole::ControlField,
-        ),
-    )
-    .1;
 
-    canvas.card(&t("settings.header_clipboard_excluded"));
-    set_settings_search_section(&t("settings.header_clipboard_excluded"));
+    let shortcuts_text = format!(
+        "← {}   → {}   ⌫ {}   ↵ {}   ⌘F",
+        t("clipboard.kbd_pin"),
+        t("clipboard.kbd_detail"),
+        t("clipboard.kbd_delete"),
+        t("clipboard.kbd_paste"),
+    );
+    let cy = canvas.next_row(described_row_h);
+    SettingsRow::separator_above_row(clipboard_view, cy, described_row_h, content_w);
+    record_settings_search_row(
+        SettingsPageId::Clipboard,
+        canvas.last_row(),
+        &shortcuts_text,
+        None,
+    );
+    let shortcut_label = make_value_label(
+        label_x,
+        cy + 16.0,
+        content_w - 2.0 * label_x,
+        18.0,
+        &shortcuts_text,
+    );
+    apply_settings_text_role(shortcut_label, SettingsTextRole::Secondary);
+    let _: () = msg_send![clipboard_view, addSubview: shortcut_label];
+    release_obj(shortcut_label);
+    canvas.card(&t("settings.sidebar_clipboard"));
+    set_settings_search_section(&t("settings.sidebar_clipboard"));
 
     sweep_unindexed_rows(&canvas, SettingsPageId::Clipboard);
     let content_bottom = canvas.finish();
@@ -2416,98 +2127,6 @@ pub(super) unsafe fn build_about_page(
     canvas.card(&t("settings.section_permissions"));
     set_settings_search_section(&t("settings.section_permissions"));
 
-    canvas.next_section_with_offset(layout.card_bottom_inset);
-    let update_row_y = canvas.next_row(described_row_h);
-    record_settings_search_row(
-        SettingsPageId::About,
-        canvas.last_row(),
-        &t("settings.row_update_auto_check"),
-        None,
-    );
-    ui.update_auto_check = SettingsRow::described(
-        about_view,
-        label_x,
-        update_row_y,
-        (ctrl_x + ctrl_w) - label_x - 70.0,
-        described_row_h,
-        &t("settings.row_update_auto_check"),
-        &t("settings.desc_update_auto_check"),
-        SettingsControl::switch(ctrl_x + ctrl_w, update_row_y + 10.0, row_h, false),
-    );
-    bind_control(target, ui.update_auto_check);
-    // Automatically-download-and-install switch, between auto-check and the check button.
-    let download_row_y = canvas.next_row(described_row_h);
-    record_settings_search_row(
-        SettingsPageId::About,
-        canvas.last_row(),
-        &t("settings.row_update_auto_download"),
-        None,
-    );
-    ui.update_auto_download = SettingsRow::described(
-        about_view,
-        label_x,
-        download_row_y,
-        (ctrl_x + ctrl_w) - label_x - 70.0,
-        described_row_h,
-        &t("settings.row_update_auto_download"),
-        &t("settings.desc_update_auto_download"),
-        SettingsControl::switch(ctrl_x + ctrl_w, download_row_y + 10.0, row_h, false),
-    );
-    bind_control(target, ui.update_auto_download);
-    // Keep the two update toggles visually grouped with the same inset divider used by other
-    // multi-row cards. The rows are contiguous here, so the divider sits at their shared edge.
-    SettingsRow::separator(about_view, update_row_y, content_w);
-    // The divider that starts the card's action band. It is created while the download row is still
-    // the row being captured -- deliberately, so the line belongs to that row and not to the band:
-    // the update flow collapses the band to zero height, and a row's views travel with its origin, so
-    // a line captured by the band would slide up by a whole row height the moment a flow starts. It
-    // stays visible in every state; it is the boundary between the toggle rows and whatever occupies
-    // the action position (the check button, or the inline update panel).
-    let update_divider = SettingsRow::separator(about_view, download_row_y, content_w);
-    ui.update_divider = update_divider;
-    // Check for updates: a full-width action band on the shared row rhythm (56pt band, 32pt control,
-    // 12pt above and below) whose title switches between "Check for Updates…", "Checking…" and
-    // "You're up to date". It is a block rather than a row -- the control spans the card and its
-    // title is flow state, so there is no label to pair it with -- and the update flow replaces it
-    // in place by collapsing this block and growing the inline panel below.
-    let band_y = canvas.next_block(SettingsLayout::SINGLE_LINE_ROW_H);
-    let check_button = SettingsRow::action_band(
-        about_view,
-        label_x,
-        band_y,
-        content_w,
-        &t("settings.btn_check_for_updates"),
-        target,
-        sel!(handleCheckForUpdates:),
-    );
-    ui.update_check_button = check_button;
-    ui.update_band_row = canvas.last_row();
-    release_obj(check_button);
-    // Inline update-flow host container: update status/progress/buttons render here instead of
-    // a separate NSWindow. Empty and hidden by default, so the About page stays compact; when a flow
-    // runs, the layout owner collapses the action band and grows this host downward from the
-    // divider, so the panel takes over the check button's position.
-    let compact_host_h = 0.0;
-    let host_top_y = canvas.next_block(compact_host_h);
-    ui.update_host_row = canvas.last_row();
-    let update_host: *mut AnyObject = msg_send![widgets::flipped_settings_view_class(), alloc];
-    let update_host: *mut AnyObject = msg_send![
-        update_host,
-        initWithFrame: NSRect::new(
-            NSPoint::new(label_x, host_top_y),
-            NSSize::new(content_w - 2.0 * label_x, compact_host_h),
-        )
-    ];
-    let _: () = msg_send![update_host, setHidden: true];
-    let _: () = msg_send![about_view, addSubview: update_host];
-    release_obj(update_host);
-    ui.update_host = update_host;
-    ui.update_host_window = window;
-    crate::updater::set_update_host(update_host, window, check_button);
-    // The collapsed card bottom hugs the check button with an 8pt inset; the inline area is
-    // not reserved by default, avoiding a large blank.
-    ui.update_card = canvas.card(&t("settings.section_updates")).card;
-    set_settings_search_section(&t("settings.section_updates"));
     sweep_unindexed_rows(&canvas, SettingsPageId::About);
     let content_bottom = canvas.finish();
     ui.page_canvases[SETTINGS_ABOUT_PAGE_INDEX] = canvas;

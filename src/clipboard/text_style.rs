@@ -7,20 +7,31 @@ use crate::callback_guard;
 const ROW_TEXT_SIZE: f64 = 12.5;
 const ROW_CODE_SIZE: f64 = 11.5;
 const FOOTER_TEXT_SIZE: f64 = 10.5;
-/// The footer's icon buttons are 28pt hit targets inside the 38pt row; the search toggle and
-/// the favorites star sit 6pt apart in the collapsed state.
 const FOOTER_ICON_BTN: f64 = 28.0;
-const FOOTER_ICON_GAP: f64 = 6.0;
+const FOOTER_SEARCH_W: f64 = 372.0;
+const FOOTER_SEARCH_STAR_GAP: f64 = 10.0;
+const FOOTER_ICON_GAP: f64 = 8.0;
 
-/// The favorites star's x in the footer. Collapsed: the second icon in the left cluster.
-/// Expanded search: the field fills the left side, so the star moves to the trailing edge and
-/// stays reachable (spacing it after the field's 12pt inset and before the same inset).
-pub(super) fn footer_favorites_button_x(expanded: bool, footer_w: f64) -> f64 {
-    if expanded {
-        footer_w - FOOTER_PAD_X - FOOTER_ICON_BTN
-    } else {
-        FOOTER_PAD_X + FOOTER_ICON_BTN + FOOTER_ICON_GAP
-    }
+/// Fixed x for the footer's favorites star (never jumps when searching or expanding detail).
+pub(super) fn footer_favorites_button_x(_expanded: bool, _footer_w: f64) -> f64 {
+    FOOTER_PAD_X + FOOTER_SEARCH_W + FOOTER_SEARCH_STAR_GAP
+}
+
+/// Fixed x for the footer's settings gear button.
+pub(super) fn footer_settings_button_x() -> f64 {
+    FOOTER_PAD_X + FOOTER_SEARCH_W + FOOTER_SEARCH_STAR_GAP + FOOTER_ICON_BTN + FOOTER_ICON_GAP
+}
+
+/// Fixed width for the always-visible footer search field (never stretches when detail expands).
+pub(super) fn footer_search_field_width(footer_w: f64) -> f64 {
+    FOOTER_SEARCH_W.min(
+        (footer_w
+            - FOOTER_PAD_X * 2.0
+            - FOOTER_ICON_BTN * 2.0
+            - FOOTER_SEARCH_STAR_GAP
+            - FOOTER_ICON_GAP)
+            .max(120.0),
+    )
 }
 
 /// The material an attributed string's ink was resolved for. The ink comes from `glass::panel_ink`, which
@@ -1303,42 +1314,19 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
     let _: () = msg_send![parent, addSubview: line];
     release_obj(line);
 
-    // the entry-count label.
-    let count_label: *mut AnyObject = msg_send![class!(NSTextField), alloc];
-    let count_label: *mut AnyObject = msg_send![
-        count_label,
-        initWithFrame: NSRect::new(
-            NSPoint::new(FOOTER_PAD_X + 28.0 + 6.0 + 28.0 + 10.0, (FOOTER_H - 14.0) / 2.0),
-            NSSize::new(FOOTER_COUNT_W, 14.0)
-        )
-    ];
-    let _: () = msg_send![count_label, setBezeled: false];
-    let _: () = msg_send![count_label, setDrawsBackground: false];
-    let _: () = msg_send![count_label, setEditable: false];
-    let _: () = msg_send![count_label, setSelectable: false];
-    let _: () = msg_send![count_label, setUsesSingleLineMode: true];
-    let _: () = msg_send![count_label, setLineBreakMode: 4isize]; // NSLineBreakByTruncatingTail
-    let cf: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: FOOTER_TEXT_SIZE];
-    let _: () = msg_send![count_label, setFont: cf];
-    let cc = crate::glass::panel_ink(
-        clipboard_palette().muted_text,
-        crate::glass::PanelInk::Muted,
-    );
-    let _: () = msg_send![count_label, setTextColor: cc];
-    let _: () = msg_send![parent, addSubview: count_label];
-    release_obj(count_label);
-    *FOOTER_COUNT.lock().unwrap() = Some(ObjPtr::new(count_label));
-    *FOOTER_COUNT_LABEL.lock().unwrap() = Some(ObjPtr::new(count_label));
+    *FOOTER_COUNT.lock().unwrap() = None;
+    *FOOTER_COUNT_LABEL.lock().unwrap() = None;
+    *crate::clipboard::SEARCH_TOGGLE_BUTTON.lock().unwrap() = None;
 
-    // The footer's left cluster: search toggle and favorites page star, each a 28pt hit target
-    // inside the 38pt row.
+    // Fixed left cluster: always-visible 372pt search field (built in build_picker_search_field),
+    // followed by the favorites star and settings gear buttons at fixed coordinates.
     let icon_button = |symbol: &str, x: f64, action: Sel, label: &str| -> *mut AnyObject {
         let button: *mut AnyObject = msg_send![hover_button_class(), alloc];
         let button: *mut AnyObject = msg_send![
             button,
             initWithFrame: NSRect::new(
-                NSPoint::new(x, (FOOTER_H - 28.0) / 2.0),
-                NSSize::new(28.0, 28.0)
+                NSPoint::new(x, (FOOTER_H - FOOTER_ICON_BTN) / 2.0),
+                NSSize::new(FOOTER_ICON_BTN, FOOTER_ICON_BTN)
             )
         ];
         let _: () = msg_send![button, setBordered: false];
@@ -1384,13 +1372,6 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
         release_obj(button);
         button
     };
-    let search_button = icon_button(
-        "magnifyingglass",
-        FOOTER_PAD_X,
-        sel!(togglePickerSearch:),
-        "clipboard.search_button",
-    );
-    *crate::clipboard::SEARCH_TOGGLE_BUTTON.lock().unwrap() = Some(ObjPtr::new(search_button));
     let star_button = icon_button(
         "star",
         footer_favorites_button_x(false, w),
@@ -1398,6 +1379,23 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
         "clipboard.favorites_button",
     );
     *crate::clipboard::FAVORITES_BUTTON.lock().unwrap() = Some(ObjPtr::new(star_button));
+    let _settings_button = icon_button(
+        "gearshape",
+        footer_settings_button_x(),
+        sel!(openClipboardSettings:),
+        "clipboard.settings_tooltip",
+    );
+
+    // Only when the detail pane widens the panel past PICKER_W, show the item count and 4
+    // shortcut legends on the far right (default 470pt footer shows only search + star + gear).
+    let show_expanded_legends = w > PICKER_W + 40.0;
+    if !show_expanded_legends {
+        *FOOTER_LEGENDS.lock().unwrap() = Vec::new();
+        super::detail::refresh_favorites_button();
+        super::detail::apply_search_visibility();
+        super::drag::raise_drag_surface(parent);
+        return;
+    }
 
     // The shortcut legends (kbd keycap + label) are laid out right-to-left on one row.
     let kbd_keys = ["↵", "⌫", "→", "←"];
@@ -1543,6 +1541,35 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
         x -= FOOTER_GROUP_GAP;
         let _ = i;
     }
+    // Place the item count just left of the shortcut legends in the expanded detail footer.
+    let count_x = (x - FOOTER_COUNT_W - 4.0).max(footer_settings_button_x() + FOOTER_ICON_BTN + 16.0);
+    let count_label: *mut AnyObject = msg_send![class!(NSTextField), alloc];
+    let count_label: *mut AnyObject = msg_send![
+        count_label,
+        initWithFrame: NSRect::new(
+            NSPoint::new(count_x, (FOOTER_H - 14.0) / 2.0),
+            NSSize::new(FOOTER_COUNT_W, 14.0)
+        )
+    ];
+    let _: () = msg_send![count_label, setBezeled: false];
+    let _: () = msg_send![count_label, setDrawsBackground: false];
+    let _: () = msg_send![count_label, setEditable: false];
+    let _: () = msg_send![count_label, setSelectable: false];
+    let _: () = msg_send![count_label, setUsesSingleLineMode: true];
+    let _: () = msg_send![count_label, setLineBreakMode: 4isize];
+    let _: () = msg_send![count_label, setAlignment: 2isize]; // right-aligned next to legends
+    let cf: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: FOOTER_TEXT_SIZE];
+    let _: () = msg_send![count_label, setFont: cf];
+    let cc = crate::glass::panel_ink(
+        clipboard_palette().muted_text,
+        crate::glass::PanelInk::Muted,
+    );
+    let _: () = msg_send![count_label, setTextColor: cc];
+    let _: () = msg_send![parent, addSubview: count_label];
+    release_obj(count_label);
+    *FOOTER_COUNT.lock().unwrap() = Some(ObjPtr::new(count_label));
+    *FOOTER_COUNT_LABEL.lock().unwrap() = Some(ObjPtr::new(count_label));
+
     *FOOTER_LEGENDS.lock().unwrap() = legends;
     super::detail::refresh_favorites_button();
     super::detail::apply_search_visibility();

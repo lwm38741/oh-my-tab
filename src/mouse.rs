@@ -5,13 +5,11 @@
 pub(crate) mod device;
 pub(crate) mod event_tap;
 pub(crate) mod ffi;
-pub(crate) mod keysim;
 pub(crate) mod pointer;
 pub(crate) mod resolve;
 pub(crate) mod scrolling;
 pub(crate) mod shortcut;
 pub(crate) mod smooth;
-pub(crate) mod system_action;
 
 /// The development force-on flag starts the mouse tap so smooth scroll can be exercised without
 /// changing the persisted mouse master switch.
@@ -95,8 +93,6 @@ pub(crate) fn stop() {
     // Signal stop on the current thread, but move the potentially blocking join to a background
     // reaper so AppKit's mouse callback never stalls.
     event_tap::stop();
-    keysim::release_all_queued();
-    keysim::clear_system_button_states();
     std::thread::spawn(move || {
         if let Some(handle) = handle {
             let _ = handle.join();

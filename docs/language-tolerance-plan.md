@@ -104,7 +104,6 @@ M1 的边界看行为不看形态：`--smoke-overlay` 会召唤真实浮窗，`-
 | LT1-A05 | A | `settings/widgets.rs:2739`／`:2740` | 带 caption 的行标题（单行） | SET | T4 | FIT（tooltip 不豁免标签） | `--smoke-settings-layout` |
 | LT1-A06 | A | `settings/widgets.rs:1011` | link／行内按钮标题 | SET | T4 | FIT | `--smoke-settings-layout` |
 | LT1-A07a | A | `settings/widgets.rs:405`（`components.rs:936`／`:1114`） | 设置按钮标题 | SET | SILENT | FIT；先补省略号使失败可见 | `--smoke-settings-layout` |
-| LT1-A07b | A | `settings/widgets.rs:405`（`updater.rs:1520`／`:1530`／`:1561`／`:1949`） | 更新弹窗各阶段按钮标题 | UPD | SILENT | FIT；同上。**入口不是 `--test-update-notice`**：该开关只发系统通知（`updater.rs:2637`），点击后走 `update_notice.rs:161` 进设置页 About 更新区；含这些按钮的弹窗由 `make_custom_update_found_window`（`updater.rs:1430`，调用点 `:2365`）按 `stage` 构造，是另一条路径 | 待新增：按 `update_prompt_kind`（`updater.rs:112`）的四个阶段——Available／Downloaded／Installing／InformationOnly——**直接构造**弹窗并断言 |
 | LT1-A07c | A | `settings/widgets.rs:405`（`onboarding.rs:795`） | 引导页按钮标题 | ONB | SILENT | FIT；同上 | `--smoke-onboarding-live-apply` |
 | LT1-A08 | A | `settings/widgets.rs:2786`（`components.rs:548`） | 高行标签 | SET | SILENT | FIT；同上 | `--smoke-settings-layout` |
 | LT1-A09 | A | `clipboard/text_style.rs:1105` | 条数 | CLIP | T4 | FIT | `--smoke-clipboard` |

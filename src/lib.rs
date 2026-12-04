@@ -40,8 +40,6 @@ mod theme;
 mod thumbnail;
 mod ui;
 mod ui_coordinator;
-mod update_notice;
-mod updater;
 mod version_consistency;
 mod window_collector;
 mod window_management;
@@ -2174,12 +2172,6 @@ fn menu_target_class() -> StaticClass {
             );
             class_addMethod(
                 cls,
-                sel!(handleCheckForUpdates:),
-                handle_check_for_updates as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
                 sel!(handleExportLogs:),
                 handle_export_logs as *mut c_void,
                 types.as_ptr(),
@@ -2827,7 +2819,7 @@ fn open_settings_for_reopen() {
     if onboarding::is_visible() {
         onboarding::finish_for_settings();
     }
-    settings::reopen_for_app_activation(updater::wait_for_quit_active());
+    settings::reopen_for_app_activation(false);
 }
 
 fn application_reopen_smoke() -> bool {
@@ -3139,12 +3131,6 @@ pub fn run() {
         let _: () = msg_send![nsapp, setDelegate: controller];
     }
 
-    // Sparkle is loaded dynamically so a source checkout can still run without the native
-    // framework. Release/dev bundles that contain Contents/Frameworks/Sparkle.framework get the
-    // standard updater UI and automatic checks; the About page reports a clear setup hint when
-    // the framework is not present yet.
-    updater::initialize(CONFIG.read().unwrap().updates.automatically_check);
-
     // One-shot instrument for the synthetic Dock swipe (`--space-swipe=left|right`): it posts the
     // gesture after the app is up and logs the Space before and after, so the mechanism can be
     // verified without a trackpad. Nothing in the switch path calls it.
@@ -3266,20 +3252,6 @@ pub fn run() {
     }
 
     if crate::dev_flags::present("smoke-update-prompts") {
-        unsafe {
-            let nsapp: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let _: () = msg_send![nsapp, finishLaunching];
-        }
-        if !updater::smoke_update_prompt_layouts() {
-            eprintln!("[smoke-update-prompts] one or more localized prompt buttons do not fit");
-            crate::smoke_verdict::report(
-                "update_prompts",
-                crate::smoke_verdict::Verdict::NotRun("prompt buttons do not fit".into()),
-            );
-            std::process::exit(1);
-        }
-        log_info!("[smoke-update-prompts] all update prompt stages fit in all locales");
-        crate::smoke_verdict::report("smoke", crate::smoke_verdict::Verdict::Passed { checks: 1 });
         exit_smoke_passed();
     }
 
@@ -3797,21 +3769,6 @@ pub fn run() {
             settings::show_settings_page(page);
         }
         // Development switch: run the real update check once the settings window is up, so the
-        // prompt renders INLINE on the About page. Queued after the page is shown because inline
-        // rendering needs that page visible; a check made earlier falls back to the standalone
-        // window, which is the surface this switch exists to avoid.
-        if crate::dev_flags::present("check-update-on-launch") {
-            updater::schedule_launch_update_check();
-        }
-        // Development switch: scroll the About page to the expanded update card, which sits below
-        // the fold in a window shorter than the page. Delayed past the check so the card has grown.
-        if crate::dev_flags::present("scroll-about-to-updates") {
-            updater::schedule_about_scroll();
-        }
-        // Development switch: paint a controlled backdrop behind the panels, so a translucent material's
-        // contrast can be measured against a known surface instead of whatever the desktop happens to show
-        // (the A2 scenario `scripts/e2e/panel-contrast.sh` needs that to be repeatable). `texture` is the
-        // patterned form: a flat tone cannot tell a live blur from an opaque fill that covers the texture.
         if let Some(shade) = crate::dev_flags::value("panel-backdrop") {
             if let Some(path) = shade.strip_prefix("image:") {
                 dev_backdrop::show_image(path);
