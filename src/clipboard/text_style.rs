@@ -1299,7 +1299,11 @@ pub(super) unsafe fn relayout_footer(parent: *mut AnyObject, width: f64) {
     if let Some(footer) = old_footer {
         let _: () = msg_send![footer.0, removeFromSuperview];
     }
+    // The old footer owned the search field; drop the stale pointer before the rebuild creates
+    // the new footer chrome.
+    *super::SEARCH_FIELD.lock().unwrap() = None;
     build_footer(parent, width);
+    super::detail::build_picker_search_field();
     let total = CLIP_HISTORY.lock().unwrap().len();
     refresh_footer_count(total);
     super::drag::raise_drag_surface(parent);
