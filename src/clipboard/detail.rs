@@ -1126,7 +1126,7 @@ pub(super) unsafe fn refresh_favorites_button() {
 /// Build the footer's expandable search field once. It sits over the footer's left area, hidden
 /// until the search icon or Cmd+F opens it; the star button keeps its place on the right.
 pub(super) unsafe fn build_picker_search_field() {
-    extern "C" fn search_cancel_shim(_self: *mut AnyObject, _cmd: Sel) {
+    extern "C" fn search_cancel_shim(_self: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         callback_guard::void("search_cancel_shim", || {
             super::notifications::search_field_cancel(_self as *mut c_void, _cmd);
         });
@@ -1148,7 +1148,7 @@ pub(super) unsafe fn build_picker_search_field() {
             |builder| {
                 builder.add_method::<AnyObject, _>(
                     sel!(cancelOperation:),
-                    search_cancel_shim as extern "C" fn(*mut AnyObject, Sel),
+                    search_cancel_shim as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
                 );
                 builder.add_method::<AnyObject, _>(
                     sel!(clearSearch:),

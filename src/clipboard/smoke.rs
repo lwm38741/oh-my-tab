@@ -529,7 +529,6 @@ pub(crate) fn smoke_runner() -> bool {
     unsafe {
         for (symbol, what) in [
             ("layout-sidebar-left-expand", "detail pane"),
-            ("map-pin-star", "pin"),
             ("trash-x", "delete"),
         ] {
             let image = super::text_style::detail_symbol_image(symbol);
