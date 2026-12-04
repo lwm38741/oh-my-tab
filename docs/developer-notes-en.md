@@ -167,9 +167,9 @@ is not presented as minimized. When the ordered-in field
 could not be read, the accessibility answer decides alone and the WindowServer tag is consulted only
 for a window accessibility does not publish at all.
 
-Thumbnails: such a card never *requests* a capture -- the private capture call this app uses
-(`SLSHWCaptureWindowList`) cannot capture a window off the active desktop, and no reference
-implementation asks it to -- but it does show a frame the cache already holds from when the window was
+Thumbnails: such a card never *requests* a capture -- the capture calls this app uses
+(`SLSHWCaptureWindowList`, plus `CGWindowListCreateImage` for a window that extends past a display)
+cannot capture a window off the active desktop, and no reference implementation asks it to -- but it does show a frame the cache already holds from when the window was
 on its own desktop -- the producers filter it out while the renderer keeps reading the cache, and the e2e
 (M2) snapshot publishes `thumbnail_ready` so that behaviour is assertable. Refusing to render that frame as well was
 wrong: a user who visits both desktops has one for most cards, and reference implementations keep the
@@ -210,6 +210,85 @@ Accessibility trust and was wrong: the call does switch, and both reference impl
 for a cross-Space target. Which attempt moved the Space is published per raise, and
 `scripts/e2e/space-desktops.sh` runs one pass with activation suppressed so the rescue is verified on
 its own rather than inferred.
+
+## Which processes become switch targets
+
+An **app extension** publishes ordinary windows but cannot be activated, so its card never opens.
+The collector drops extension processes before any Accessibility work
+(`app_identity::is_extension_process`), because nothing about the window gives them away.
+
+The evidence, measured on macOS 26 with the System Settings panes open. The command lists every
+window the WindowServer reports, then prints the extension-owned ones with their layer, alpha and
+bounds; the pids in the sample below belong to that session, not to this document:
+
+```sh
+swift - <<'EOF'
+import AppKit
+import CoreGraphics
+let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]]
+for w in all {
+  let pid = w[kCGWindowOwnerPID as String] as? Int ?? -1
+  guard let app = NSRunningApplication(processIdentifier: pid_t(pid)),
+        (app.executableURL?.path ?? "").contains(".appex") else { continue }
+  print("pid=\(pid) layer=\(w[kCGWindowLayer as String] ?? "?") alpha=\(w[kCGWindowAlpha as String] ?? "?") bounds=\(w[kCGWindowBounds as String] ?? "?")")
+}
+EOF
+```
+
+```
+pid=6622 layer=0 alpha=1 bounds={740x923 at 577,93}   DisplaysExt.appex, 6 windows
+pid=6629 layer=0 alpha=1 bounds={740x923 at 577,93}   LockScreen.appex, 1 window
+pid=12862 layer=0 alpha=1                             VPN.appex, 2 windows
+```
+
+Every window rule admits them: the layer is the normal one, the surface is opaque and
+ordinary-sized. The failure is one level up, in the process:
+
+```
+[raise] SLPS failed: _SLPSSetFrontProcessWithOptions pid=6629 status=-606   (procNotFound)
+[raise] activate fallback failed: pid=6629 activateWithOptions=false
+[raise] fast recovery exhausted: activate=false slps=false click=true attempts=2
+```
+
+`AXRaise` answers `first_err=0` on the same card, which is the trap: accessibility accepts the
+request and the window still does not come forward, so a raise that reports success is not evidence
+that the user can switch to it.
+
+The rule therefore keys on where the executable lives, `.appex/Contents/MacOS/`, not on the window
+and not on `activationPolicy`. `prohibited` looks like the natural test and is the wrong one: on the
+same machine 12 processes owning windows reported it, and one of them is the 豆包输入法 input method
+under `/Library/Input Methods/DoubaoIme.app`, a legitimate switch target. A path test separates the
+extensions without a list to maintain. Count them yourself with the command below; `prohibited` is
+`NSApplicationActivationPolicyProhibited`, and the sample count is from one session, not a constant:
+
+```sh
+swift - <<'EOF'
+import AppKit
+import CoreGraphics
+let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]]
+var owners = Set<pid_t>()
+for w in all { owners.insert(pid_t(w[kCGWindowOwnerPID as String] as? Int ?? -1)) }
+var byPolicy: [String: Int] = [:]
+for pid in owners {
+  guard let app = NSRunningApplication(processIdentifier: pid) else { continue }
+  let policy: String
+  switch app.activationPolicy {
+  case .regular: policy = "regular"
+  case .accessory: policy = "accessory"
+  case .prohibited: policy = "prohibited"
+  @unknown default: policy = "unknown"
+  }
+  byPolicy[policy, default: 0] += 1
+  if policy == "prohibited" { print("prohibited", pid, app.executableURL?.path ?? "?") }
+}
+print(byPolicy)
+EOF
+```
+
+The three reference implementations each miss this class, and each for an instructive reason:
+BetterCmdTab drops `layer >= 20 || layer < 0`, alt-tab-macos drops *phantom* windows (ordered out or
+`alpha == 0`), and DockDoor takes `layer == 0` plus one bundle-identifier denylist. All three keep
+the extension's window, because all three rules describe the window and the window is normal.
 
 ## Thumbnail card sizing
 
@@ -253,6 +332,49 @@ maximized window chose 1.10 (248pt) and summoning from a non-maximized one chose
 stable size"; the alternative -- accept at most one overflowing teaser row before stepping down, and
 stop the width cap from following a single maximized window -- is tracked in `docs/review-backlog.md`.
 
+## Thumbnail capture: on-screen windows and windows past the display edge
+
+Two capture entry points exist, and which one runs is a property of the window:
+
+- the private `SLSHWCaptureWindowList` call (`thumbnail/capture.rs`) for the normal case. It clips a
+  window to the display it is visible on.
+- `CGWindowListCreateImage` for a window that lies partly outside every display. Its `CGRectNull`
+  bounds ask for the window's own bounding box, so the frame keeps the part that hangs past the edge.
+
+The decision compares the window's public CG bounds with the **union** of the display rectangles
+(`window_extent` -> `rect_covered_by_rects`): a window straddling two adjacent displays is fully on
+screen, one that sits inside the bounding box of two displays but in the gap between them is not, and
+the menu-bar/Dock reservations are part of the display (they never make a window off screen). When the
+window's bounds or the display set cannot be read, the private path runs -- "could not tell" is never
+treated as "partly off screen".
+
+Measured 2026-11-11 on macOS 27.2.1, on a 1470x923 window whose bottom 500pt lies below a 1920x1080
+display (reproduce by capturing such a window with both calls): `CGWindowListCreateImage(CGRectNull,
+kCGWindowListOptionIncludingWindow, wid, kCGWindowImageBoundsIgnoreFraming)` returns 2940x1846 px --
+the whole window, the off-screen part with real content -- while `SLSHWCaptureWindowList` returns
+2940x846 px, the visible part only. Every `CGSWindowCaptureOptions` bit tried (bestResolution, nominal,
+fullSize, ignoreGlobalClipShape and their combinations) returns the clipped size, so no flag makes the
+private call unclip.
+
+`CGWindowListCreateImage` is deprecated in macOS 14 and obsoleted in macOS 15, and the macOS 15 release
+notes say applications using such capture APIs "can trigger system alerts indicating they might be able
+to collect detailed information about the user". That is why it is used only for the case the private
+call cannot serve, and why the symbol is resolved at runtime (`skylight.rs`): a future macOS that drops
+it falls back to the clipped private path instead of the app failing to launch.
+
+A frame is not called complete because it came from the full-window call: its aspect ratio is compared
+with the window's (`capture_matches_window_aspect`, +-25%), and a frame whose aspect still matches only
+the visible part is counted as an aspect anomaly (`offscreen_aspect_anomaly` in the thumbnail metrics
+line) and logged. That is evidence of clipping, not proof of the opposite -- a proportional clip keeps
+the aspect, and a resize during the capture can make a complete frame look anomalous -- so the count is
+diagnostic and never decides whether a frame is stored. The
+header also documents a transparent black image for a window that could not be read (sharing type
+`kCGWindowSharingNone`, for instance); such a frame is rejected as invalid and the private call runs
+instead. The regression assertion is the M2 runner `offscreen_capture_smoke`: it creates its own window
+with a magenta marker in the part that hangs below the lowest display and asserts, through the
+production `capture_window`, that the frame has the window's aspect **and** still contains the marker --
+a size-only check would pass a frame whose off-screen part is black.
+
 ## Logging and memory diagnostics
 
 The default log path is `~/Library/Logs/oh-my-tab/oh-my-tab.log`. Once the active file reaches 10 MB, it rolls through `oh-my-tab.log.1` to `oh-my-tab.log.5`. Each launch writes a session marker; legacy per-launch logs and backups older than 30 days are cleaned up at startup.
@@ -272,6 +394,8 @@ This matters because some mice report an incorrect primary usage. For example, *
 Bluetooth keyboards are excluded even when their HID descriptors advertise pointer usages; Kzzi-i75, for example, declares a complete Mouse collection. The device picker cross-checks the Bluetooth **GAP Appearance** value (`0x03C1` = keyboard) against the cache written by `bluetoothd` to NVRAM, matching entries by Bluetooth address. macOS uses the same source for the Bluetooth panel icon. Devices that are absent from the cache, such as newly paired devices, and non-Bluetooth devices fall back to the HID-only check.
 
 The device picker refreshes when devices connect or disconnect. These events are debounced, and delayed rechecks cover short BLE sleep and wake cycles.
+
+Enumeration itself runs off both the main thread and the HID tap's thread. One worker owns the IOHID client and every slow step — a freshly created client is scheduled on the lane's OWN runloop (fully decoupled from the tap's loop: a tap stop or restart can no longer strand an enumeration), the settle poll pumps it with CFRunLoopRunInMode so asynchronous matching advances, the recovery batch retries twice with 50ms sleeps, property reads are CF calls, and a reconnect has to re-apply the pointer properties — and publishes an immutable snapshot when a batch finishes. The tap attributes an event by looking its sender id up in that snapshot's registry-id map, and the settings page reads the same snapshot, so neither can wait for IOKit; an empty lookup submits one recovery request instead of enumerating. A miss-driven recovery re-enumerates the already-scheduled client first — a rebuild re-enters the fresh-client matching race — while consecutive *unhealed* attempts (not every recorded missed sender is attributed after the pass) back the cooldown off from 2s to 60s and earn a bounded rebuild once the streak arms — one per four further attempts; a real plug still rebuilds and re-applies immediately. The batch line in the debug log names the reason, the rebuilt flag, the device and attribution counts, and the miss totals (see `src/mouse/device.rs`).
 
 ## Clipboard recording controls (pause, excluded applications)
 

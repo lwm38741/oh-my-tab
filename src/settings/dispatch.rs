@@ -3,11 +3,12 @@
 use super::sidebar;
 use super::*;
 use crate::callback_guard;
+use std::sync::Mutex;
 
 // Every change is written to the in-memory CONFIG immediately with a debounced disk write;
-// no pending/staged state exists anymore. Numeric text fields may hold transient invalid
-// values while typing (applied only when valid); sliders take effect live while drags
-// persist with a debounce.
+// no pending/staged state exists anymore. The numeric text field holds a draft until it is
+// committed: its value is destructive (lowering the entry limit trims the history), so a
+// half-typed number must never reach the runtime, and the draft survives a content rebuild.
 
 /// Editable control ids. The pointer → field mapping lives in control_field_of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,12 +39,6 @@ pub(super) enum ControlField {
     PanelQuitEnabled,
     CornerRadius,
     Modifier,
-    KeystrokeDisplayEnabled,
-    KeystrokeDisplayMode,
-    KeystrokeDisplayTapLevel,
-    KeystrokeDisplayPosition,
-    KeystrokeDisplayInitialPosition,
-    KeystrokeDisplayMaxExtent,
     MouseEnabled,
     ReverseScroll,
     ScrollMode,
@@ -67,22 +62,9 @@ pub(super) enum ControlField {
     ClipboardMaxEntries,
     ClipboardAutoExpireDays,
     ClipboardImageRows,
-    ClipboardPinFollow,
     ClipboardPickerPlacement,
-    // The Key Bindings page's two group switches. The per-binding rows are dynamic and dispatch
-    // through their own sender-pointer lookups (`handleBindingToggle:`/`handleBindingDelete:`), not
-    // through this static control table.
-    KeyBindingsEnabled,
     UpdateAutoCheck,
     UpdateAutoDownload,
-    // Finder Menu page. The two vec-backed lists carry the switch's catalog index: the control's
-    // identity is its entry in FINDER_MENU_FILE_TYPES / finder_menu::terminals(), and the config
-    // value is rebuilt in that order rather than in click order.
-    FinderMenuEnabled,
-    FinderMenuLayout,
-    FinderMenuNewFileType(usize),
-    FinderMenuTerminal(usize),
-    FinderMenuCopyPath,
 }
 
 /// Identify a field by its control pointer (the window is reused, pointers are stable).
@@ -127,37 +109,6 @@ unsafe fn control_field_of(sender: *mut AnyObject) -> Option<ControlField> {
             .or_else(|| m(u.panel_quit_enabled, ControlField::PanelQuitEnabled))
             .or_else(|| m(u.corner_radius, ControlField::CornerRadius))
             .or_else(|| m(u.modifier, ControlField::Modifier))
-            .or_else(|| {
-                m(
-                    u.keystroke_display_enabled,
-                    ControlField::KeystrokeDisplayEnabled,
-                )
-            })
-            .or_else(|| m(u.keystroke_display_mode, ControlField::KeystrokeDisplayMode))
-            .or_else(|| {
-                m(
-                    u.keystroke_display_tap_level,
-                    ControlField::KeystrokeDisplayTapLevel,
-                )
-            })
-            .or_else(|| {
-                m(
-                    u.keystroke_display_position,
-                    ControlField::KeystrokeDisplayPosition,
-                )
-            })
-            .or_else(|| {
-                m(
-                    u.keystroke_display_initial_position,
-                    ControlField::KeystrokeDisplayInitialPosition,
-                )
-            })
-            .or_else(|| {
-                m(
-                    u.keystroke_display_max_extent,
-                    ControlField::KeystrokeDisplayMaxExtent,
-                )
-            })
             .or_else(|| m(u.enable_mouse, ControlField::MouseEnabled))
             .or_else(|| m(u.reverse_scroll, ControlField::ReverseScroll))
             .or_else(|| m(u.scroll_mode, ControlField::ScrollMode))
@@ -236,31 +187,14 @@ unsafe fn control_field_of(sender: *mut AnyObject) -> Option<ControlField> {
                 )
             })
             .or_else(|| m(u.clipboard_image_rows, ControlField::ClipboardImageRows))
-            .or_else(|| m(u.clipboard_pin_follow, ControlField::ClipboardPinFollow))
             .or_else(|| {
                 m(
                     u.clipboard_picker_placement,
                     ControlField::ClipboardPickerPlacement,
                 )
             })
-            .or_else(|| m(u.key_bindings_enabled, ControlField::KeyBindingsEnabled))
             .or_else(|| m(u.update_auto_check, ControlField::UpdateAutoCheck))
             .or_else(|| m(u.update_auto_download, ControlField::UpdateAutoDownload))
-            .or_else(|| m(u.finder_menu_enabled, ControlField::FinderMenuEnabled))
-            .or_else(|| m(u.finder_menu_layout, ControlField::FinderMenuLayout))
-            .or_else(|| {
-                u.finder_menu_new_file_switches
-                    .iter()
-                    .position(|ctrl| *ctrl as usize == ptr)
-                    .map(ControlField::FinderMenuNewFileType)
-            })
-            .or_else(|| {
-                u.finder_menu_terminal_switches
-                    .iter()
-                    .position(|ctrl| *ctrl as usize == ptr)
-                    .map(ControlField::FinderMenuTerminal)
-            })
-            .or_else(|| m(u.finder_menu_copy_path, ControlField::FinderMenuCopyPath))
     })
 }
 
@@ -342,6 +276,21 @@ pub(super) fn refresh_clipboard_separate_clear_all_switch_from_config() {
     });
 }
 
+/// Re-read the numeric entry limit from CONFIG. The field's own edits are drafts (shown as typed,
+/// and a reload must not overwrite them); a config reload, an import or a defaults restore can move
+/// the committed limit while the settings window stays open, and without this the page keeps
+/// describing a limit the app no longer uses.
+pub(super) fn refresh_clipboard_max_entries_from_config() {
+    let text = max_entries_field_text();
+    unsafe {
+        with_settings_ui(|ui| {
+            if let Some(u) = ui.as_ref() {
+                set_field(u.clipboard_max_entries, text);
+            }
+        });
+    }
+}
+
 pub(super) fn apply_recorded_clipboard_shortcut(shortcut: &str) {
     let old = CONFIG.read().unwrap().clone();
     let mut updated = old.clone();
@@ -353,175 +302,10 @@ pub(super) fn apply_recorded_clipboard_shortcut(shortcut: &str) {
     apply_config_change(&old, &updated, ConfigChangeSource::Settings);
 }
 
-/// The settings-side owner of the panel size preview.
-///
-/// A slider drag produces one action per mouse-dragged event, but only the first should show the
-/// panel and lift its window level, and the preview has to end exactly once -- on mouse-up, on a
-/// lost pointer, or when the window or the feature goes away. This keeps that small state machine
-/// in one place instead of threading flags through the control callback.
-#[derive(Default)]
-struct MaxExtentPreview {
-    active: bool,
-}
-
-thread_local! {
-    static MAX_EXTENT_PREVIEW: RefCell<MaxExtentPreview> = RefCell::new(MaxExtentPreview::default());
-}
-
-/// Show (or resize) the panel preview at `percent`. Called from the slider action, so it runs for
-/// every step of the drag.
-pub(super) fn preview_max_extent(percent: u32) {
-    if !crate::is_main_thread() {
-        return;
-    }
-    // Only a pointer gesture gets a preview. Keyboard and accessibility changes (arrow keys on the
-    // focused slider, AX increment) also post this action, but they have no release to end a
-    // preview with -- starting one there would leave the panel up with nothing to take it down.
-    if !left_mouse_button_is_down() {
-        return;
-    }
-    // begin() is idempotent: it only shows and raises on the first call of a drag. The flag here
-    // only records that an end is owed, so repeated steps do not repeatedly tear the preview down.
-    MAX_EXTENT_PREVIEW.with(|preview| preview.borrow_mut().active = true);
-    crate::keystroke_display::begin_max_extent_preview(percent);
-}
-
-/// Whether the left mouse button is physically down right now. `NSEvent` reports the hardware
-/// state, so it is true both inside AppKit drag tracking and outside a window event dispatch.
-pub(crate) fn left_mouse_button_is_down() -> bool {
-    const LEFT_MOUSE_BUTTON_MASK: usize = 1;
-    unsafe {
-        let pressed: usize = msg_send![class!(NSEvent), pressedMouseButtons];
-        pressed & LEFT_MOUSE_BUTTON_MASK != 0
-    }
-}
-
-/// End the preview if one is running, and put the control back in step with what was actually
-/// committed. Safe to call repeatedly and from every teardown path.
-///
-/// The resync is not cosmetic: NSSlider keeps reporting the position the pointer last tracked,
-/// while the action handler snaps the *committed* value to a whole ten. After a track click or a
-/// double-click reset those differ (the knob can read 57 while 50 was committed and is what the
-/// readout shows), and without this the knob stays where the pointer left it.
-pub(crate) fn end_max_extent_preview() {
-    if !crate::is_main_thread() {
-        return;
-    }
-    let was_active = MAX_EXTENT_PREVIEW.with(|preview| {
-        let mut preview = preview.borrow_mut();
-        let was = preview.active;
-        preview.active = false;
-        was
-    });
-    if was_active {
-        crate::keystroke_display::end_max_extent_preview();
-    }
-}
-
 /// Bind a control to the unified change callback (switches/popups/sliders).
 pub(super) unsafe fn bind_control(target: *mut AnyObject, ctrl: *mut AnyObject) {
     let _: () = msg_send![ctrl, setTarget: target];
     let _: () = msg_send![ctrl, setAction: sel!(handleControlChanged:)];
-}
-
-/// Whether a Finder Menu switch is on. A control that was never built counts as off, so reading
-/// the list can never dereference a null pointer.
-unsafe fn finder_menu_switch_on(control: *mut AnyObject) -> bool {
-    if control.is_null() {
-        return false;
-    }
-    let state: isize = msg_send![control, state];
-    state == 1
-}
-
-/// Rebuild a vec-backed config list from the page's switch states, in the identity table's order.
-///
-/// The checkbox decides membership only: the ids are the catalog (file types or terminal bundle
-/// ids) and the result follows it, never the order boxes were ticked, because the menu renders the
-/// stored vec as its item order.
-fn checked_ids<'a>(ids: impl IntoIterator<Item = &'a str>, states: &[bool]) -> Vec<String> {
-    ids.into_iter()
-        .zip(states.iter().copied())
-        .filter(|(_, checked)| *checked)
-        .map(|(id, _)| id.to_string())
-        .collect()
-}
-
-/// Fill every Finder Menu control from the config and settle the dependent enable states.
-///
-/// Shared by the ordinary open fill and the in-place config reload so the two cannot disagree
-/// about what the page shows: a switch is membership of its id in the config vec, in catalog order.
-pub(super) unsafe fn fill_finder_menu_controls(ui: &SettingsUi, cfg: &Config) {
-    set_field(
-        ui.finder_menu_status,
-        super::finder_menu_status_text_now(crate::finder_menu::extension_enabled()),
-    );
-    let layout_idx = crate::config::FINDER_MENU_LAYOUTS
-        .iter()
-        .position(|layout| *layout == cfg.finder_menu.layout.as_str())
-        .unwrap_or(0) as isize;
-    let _: () = msg_send![ui.finder_menu_layout, selectItemAtIndex: layout_idx];
-    let _: () = msg_send![
-        ui.finder_menu_enabled,
-        setState: if cfg.finder_menu.enabled { 1isize } else { 0isize }
-    ];
-    for (index, control) in ui.finder_menu_new_file_switches.iter().enumerate() {
-        let checked = crate::config::FINDER_MENU_FILE_TYPES
-            .get(index)
-            .is_some_and(|extension| {
-                cfg.finder_menu
-                    .new_file_types
-                    .iter()
-                    .any(|value| value == extension)
-            });
-        let _: () = msg_send![*control, setState: if checked { 1isize } else { 0isize }];
-    }
-    for (index, control) in ui.finder_menu_terminal_switches.iter().enumerate() {
-        let checked = crate::finder_menu::terminals()
-            .get(index)
-            .is_some_and(|spec| {
-                cfg.finder_menu
-                    .terminals
-                    .iter()
-                    .any(|bundle_id| bundle_id == spec.bundle_id)
-            });
-        let _: () = msg_send![*control, setState: if checked { 1isize } else { 0isize }];
-    }
-    let _: () = msg_send![
-        ui.finder_menu_copy_path,
-        setState: if cfg.finder_menu.copy_path {
-            1isize
-        } else {
-            0isize
-        }
-    ];
-    update_finder_menu_controls_enabled(ui);
-}
-
-/// Freeze the Finder Menu options below the master switch, and keep each terminal row gated by
-/// whether that app is installed. The page build also calls this after creating the rows.
-pub(super) unsafe fn update_finder_menu_controls_enabled(ui: &SettingsUi) {
-    let state: isize = msg_send![ui.finder_menu_enabled, state];
-    let on = state == 1;
-    let master_tooltip = t("settings.finder_menu.tooltip_disabled");
-    let mut controls = vec![ui.finder_menu_layout, ui.finder_menu_copy_path];
-    controls.extend(ui.finder_menu_new_file_switches.iter().copied());
-    for ctrl in controls {
-        SettingsRow::set_enabled_with_tooltip(ctrl, on, &master_tooltip);
-    }
-    let not_installed = t("settings.finder_menu.terminal_not_installed");
-    for (index, control) in ui.finder_menu_terminal_switches.iter().enumerate() {
-        let installed = crate::finder_menu::terminals()
-            .get(index)
-            .is_some_and(|spec| crate::finder_menu::terminal_installed(spec.bundle_id));
-        if !on {
-            SettingsRow::set_enabled_with_tooltip(*control, false, &master_tooltip);
-        } else if installed {
-            SettingsRow::set_enabled_with_tooltip(*control, true, "");
-        } else {
-            SettingsRow::set_enabled_with_tooltip(*control, false, &not_installed);
-        }
-    }
 }
 
 /// The unified control callback (switches/popups/sliders/color well): identify the field and
@@ -617,11 +401,6 @@ unsafe fn refresh_dependent_control_visibility(field: ControlField) {
             ControlField::ThumbnailsEnabled => {
                 // The App Switcher page's layout owner shows/hides the pair and settles the page.
                 update_display_mode_dependent_visibility(ui);
-            }
-            ControlField::FinderMenuEnabled => {
-                // The page's options are meaningless while the menu is off, like every other
-                // master switch on this page family.
-                update_finder_menu_controls_enabled(ui);
             }
             _ => {}
         }
@@ -817,68 +596,6 @@ fn apply_control_field(field: ControlField) {
                     cfg.keyboard.modifier =
                         crate::config::switcher_modifier_value_at(idx.max(0) as usize).into();
                 }
-                ControlField::KeystrokeDisplayEnabled => {
-                    let state: isize = msg_send![u.keystroke_display_enabled, state];
-                    cfg.keystroke_display.enabled = state == 1;
-                }
-                ControlField::KeystrokeDisplayMode => {
-                    let idx: isize = msg_send![u.keystroke_display_mode, indexOfSelectedItem];
-                    cfg.keystroke_display.mode = match idx {
-                        1 => "shortcuts",
-                        2 => "commands",
-                        _ => "all",
-                    }
-                    .into();
-                }
-                ControlField::KeystrokeDisplayTapLevel => {
-                    let idx: isize = msg_send![u.keystroke_display_tap_level, indexOfSelectedItem];
-                    cfg.keystroke_display.tap_level =
-                        if idx == 1 { "hid" } else { "session" }.into();
-                }
-                ControlField::KeystrokeDisplayPosition => {
-                    let index: isize = msg_send![u.keystroke_display_position, indexOfSelectedItem];
-                    cfg.keystroke_display.display_position =
-                        super::KEYSTROKE_DISPLAY_POSITION_VALUES
-                            .get(index.max(0) as usize)
-                            .copied()
-                            .unwrap_or("caret")
-                            .into();
-                }
-                ControlField::KeystrokeDisplayInitialPosition => {
-                    let index: isize =
-                        msg_send![u.keystroke_display_initial_position, indexOfSelectedItem];
-                    cfg.keystroke_display.initial_position =
-                        super::KEYSTROKE_DISPLAY_INITIAL_POSITION_VALUES
-                            .get(index.max(0) as usize)
-                            .copied()
-                            .unwrap_or("bottom")
-                            .into();
-                    // A remembered drag outranks the edge, so clear it: picking a position in
-                    // Settings is a request to see the panel there now.
-                    cfg.keystroke_display.position = None;
-                }
-                ControlField::KeystrokeDisplayMaxExtent => {
-                    let raw: isize = msg_send![u.keystroke_display_max_extent, integerValue];
-                    let percent =
-                        crate::config::keystroke_display_max_extent_percent_snap(raw.max(0) as u32);
-                    cfg.keystroke_display.max_extent_percent = percent;
-                    // Snap the control itself, so a stale click cannot leave the knob between the
-                    // steps the readout and the saved value speak.
-                    let _: () = msg_send![
-                        u.keystroke_display_max_extent,
-                        setIntegerValue: percent as isize
-                    ];
-                    crate::settings::page_builder::set_max_extent_readout(
-                        u.keystroke_display_max_extent_value,
-                        percent,
-                    );
-                    // The live preview the user asked for: the panel stays on screen and resizes
-                    // with the drag. It is a preview -- the config value above is the only thing
-                    // that persists, and the panel it draws uses virtual keycaps.
-                    if !crate::dev_flags::present("smoke-settings-collapsible-row") {
-                        preview_max_extent(percent);
-                    }
-                }
                 ControlField::MouseEnabled => {
                     let state: isize = msg_send![u.enable_mouse, state];
                     cfg.mouse.enabled = state == 1;
@@ -945,18 +662,10 @@ fn apply_control_field(field: ControlField) {
                     // Numeric text fields ride the NSControlText notification path.
                     log_debug!("[settings] numeric field via unexpected action path ignored");
                 }
-                ControlField::ClipboardPinFollow => {
-                    let idx: isize = msg_send![u.clipboard_pin_follow, indexOfSelectedItem];
-                    cfg.clipboard.pin_follow_selection = idx != 1;
-                }
                 ControlField::ClipboardPickerPlacement => {
                     let idx: isize = msg_send![u.clipboard_picker_placement, indexOfSelectedItem];
                     cfg.clipboard.picker_placement =
                         picker_placement_for_popup_index(idx).to_string();
-                }
-                ControlField::KeyBindingsEnabled => {
-                    let state: isize = msg_send![u.key_bindings_enabled, state];
-                    cfg.key_bindings.enabled = state == 1;
                 }
                 ControlField::UpdateAutoCheck => {
                     let state: isize = msg_send![u.update_auto_check, state];
@@ -965,46 +674,6 @@ fn apply_control_field(field: ControlField) {
                 ControlField::UpdateAutoDownload => {
                     let state: isize = msg_send![u.update_auto_download, state];
                     cfg.updates.automatically_download = state == 1;
-                }
-                ControlField::FinderMenuEnabled => {
-                    let state: isize = msg_send![u.finder_menu_enabled, state];
-                    cfg.finder_menu.enabled = state == 1;
-                }
-                ControlField::FinderMenuLayout => {
-                    let idx: isize = msg_send![u.finder_menu_layout, indexOfSelectedItem];
-                    cfg.finder_menu.layout = crate::config::FINDER_MENU_LAYOUTS
-                        .get(idx.max(0) as usize)
-                        .copied()
-                        .unwrap_or(crate::config::FINDER_MENU_DEFAULT_LAYOUT)
-                        .to_string();
-                }
-                ControlField::FinderMenuNewFileType(_) => {
-                    let states: Vec<bool> = u
-                        .finder_menu_new_file_switches
-                        .iter()
-                        .map(|control| finder_menu_switch_on(*control))
-                        .collect();
-                    cfg.finder_menu.new_file_types = checked_ids(
-                        crate::config::FINDER_MENU_FILE_TYPES.iter().copied(),
-                        &states,
-                    );
-                }
-                ControlField::FinderMenuTerminal(_) => {
-                    let states: Vec<bool> = u
-                        .finder_menu_terminal_switches
-                        .iter()
-                        .map(|control| finder_menu_switch_on(*control))
-                        .collect();
-                    cfg.finder_menu.terminals = checked_ids(
-                        crate::finder_menu::terminals()
-                            .iter()
-                            .map(|spec| spec.bundle_id),
-                        &states,
-                    );
-                }
-                ControlField::FinderMenuCopyPath => {
-                    let state: isize = msg_send![u.finder_menu_copy_path, state];
-                    cfg.finder_menu.copy_path = state == 1;
                 }
             }
         }
@@ -1149,9 +818,108 @@ fn write_selected_profile(cfg: &mut Config, f: impl FnOnce(&mut MouseProfile)) {
     f(&mut cfg.mouse.profiles[idx]);
 }
 
-/// While typing in a numeric text field (NSControlTextDidChange): apply only when the value
-/// is valid; invalid input leaves the in-memory config untouched and persistence goes
-/// through the debounce. Transient invalid states are allowed while typing.
+/// The entry limit's uncommitted draft, exactly as typed.
+///
+/// The value is applied on end editing (blur / Enter) or when the settings window closes. A content
+/// rebuild replaces the control first, so the draft lives here rather than in the view: the rebuilt
+/// field shows it again, and the commit still happens exactly once. Keeping the draft OUT of the
+/// config is what makes the commit a real change: `apply_config_change` compares the committed value
+/// with the new one, and while typing the poll keeps reading the committed limit.
+static MAX_ENTRIES_DRAFT: Mutex<Option<String>> = Mutex::new(None);
+
+/// The text the entry-limit field must show: the uncommitted draft when the user is typing in it,
+/// otherwise the committed value. A page build, a rebuild and a reload all ask for this, so none of
+/// them can silently replace what the user typed with the older committed number.
+pub(super) fn max_entries_field_text() -> String {
+    match MAX_ENTRIES_DRAFT.lock().unwrap().clone() {
+        Some(draft) => draft,
+        None => CONFIG.read().unwrap().clipboard.max_entries.to_string(),
+    }
+}
+
+fn set_max_entries_draft(raw: &str) {
+    *MAX_ENTRIES_DRAFT.lock().unwrap() = Some(raw.to_string());
+}
+
+fn take_max_entries_draft() -> Option<String> {
+    MAX_ENTRIES_DRAFT.lock().unwrap().take()
+}
+
+/// Whether the user has typed an entry limit that has not been committed yet. A content rebuild
+/// clears the per-field edit bit (it belongs to the old control), so this is what still says the
+/// value in the rebuilt field is the user's own.
+fn has_max_entries_draft() -> bool {
+    MAX_ENTRIES_DRAFT.lock().unwrap().is_some()
+}
+
+/// The change a typed draft produces against the committed limit: `None` when the text is not a
+/// number, is out of range, or does not change the limit.
+///
+/// Pure, so the rule the commit depends on is assertable: a typed `20` over a committed `50` IS a
+/// change (the flag that trims the history must fire at commit), while an out-of-range draft applies
+/// nothing and an unchanged one must not rewrite the file.
+fn committed_limit_change(committed: u32, draft: &str) -> Option<u32> {
+    let parsed = parse_usize(draft).ok()?;
+    if !(crate::config::CLIPBOARD_MAX_ENTRIES_MIN as usize
+        ..=crate::config::CLIPBOARD_MAX_ENTRIES_MAX as usize)
+        .contains(&parsed)
+    {
+        return None;
+    }
+    let value = parsed as u32;
+    (value != committed).then_some(value)
+}
+
+/// Apply the entry limit the user typed as a draft when it is a valid change, and persist now.
+/// Returns whether a change was applied.
+///
+/// Reads the draft, not the field: the commit must work even when the control was rebuilt under it.
+/// The draft is the LATEST text, valid or not (the keystroke handler stores it before validating),
+/// so closing the window can never commit an older, half-validated number.
+unsafe fn commit_max_entries_draft() -> bool {
+    let Some(draft) = take_max_entries_draft() else {
+        return false;
+    };
+    let committed = CONFIG.read().unwrap().clipboard.max_entries;
+    let Some(value) = committed_limit_change(committed, &draft) else {
+        // Invalid, out of range, or the same number: nothing to apply.
+        log_debug!("[settings] numeric draft {draft:?} commits no change");
+        return false;
+    };
+    write_text_field_config(TextField::ClipboardMaxEntries, TextFieldValue::U32(value));
+    persist_config_now();
+    log_debug!("[settings] entry limit committed as {value}");
+    true
+}
+
+/// Show the committed value again after a draft was rejected (invalid, out of range, unchanged).
+unsafe fn restore_max_entries_field() {
+    let text = CONFIG.read().unwrap().clipboard.max_entries.to_string();
+    with_settings_ui(|ui| {
+        if let Some(u) = ui.as_ref() {
+            set_field(u.clipboard_max_entries, text);
+        }
+    });
+}
+
+/// Commit a typed entry limit when the settings window is closing: AppKit's end-editing is what
+/// normally does this, but a hide must not depend on it having fired first.
+pub(super) fn commit_pending_max_entries_edit() {
+    let edited = take_edited_field(&EDITED_TEXT_FIELDS, TextField::ClipboardMaxEntries);
+    if !edited && !has_max_entries_draft() {
+        return;
+    }
+    callback_guard::void("commit_pending_max_entries_edit", || unsafe {
+        let _ = commit_max_entries_draft();
+    });
+}
+
+/// While typing in a numeric text field (NSControlTextDidChange): keep the typed value as a DRAFT.
+/// Nothing is written to the config and nothing is applied.
+///
+/// The entry limit is destructive to lower: every digit on the way to `500` (`5`, then `50`) is
+/// itself a valid number, and applying one would trim the history to it. The draft is applied
+/// exactly once, on commit, where `apply_config_change` compares it with the committed limit.
 pub(crate) extern "C" fn on_control_text_did_change(
     _self: *mut c_void,
     _cmd: Sel,
@@ -1163,17 +931,15 @@ pub(crate) extern "C" fn on_control_text_did_change(
             Some(f) => f,
             None => return,
         };
-        let Some((value, raw)) = parse_text_field(field) else {
+        // The LATEST text, stored before any validation: a draft that only kept valid values
+        // would stop at the last valid number on the way to an invalid one (50 -> 501 kept 50 and
+        // a window close would then trim the history to 50).
+        let Some(raw) = text_field_text(field) else {
             return;
         };
-        let _ = raw;
         EDITED_TEXT_FIELDS.fetch_or(text_field_bit(field), Ordering::SeqCst);
-        write_text_field_config(field, value, false);
-        schedule_config_persist();
-        log_debug!(
-            "[settings] numeric field {:?} applied (debounced persist)",
-            field
-        );
+        set_max_entries_draft(&raw);
+        log_debug!("[settings] numeric field {field:?} kept as a draft until commit");
     });
 }
 
@@ -1191,44 +957,53 @@ pub(crate) extern "C" fn on_control_text_did_end_editing(
                 Some(f) => f,
                 None => return,
             };
-            match parse_text_field(field) {
-                Some((value, _)) => {
-                    // Only a field the user actually typed into commits here. An untouched field is AppKit
-                    // resigning the window's automatic initial first responder (see `EDITED_TEXT_FIELDS`), and
-                    // committing it would rewrite the config file on every open.
-                    if !take_edited_field(&EDITED_TEXT_FIELDS, field) {
+            let edited = take_edited_field(&EDITED_TEXT_FIELDS, field);
+            match field {
+                TextField::ClipboardMaxEntries => {
+                    // A field the user typed into has a draft; one nobody touched has neither.
+                    // The edit bit alone is not enough: a content rebuild clears it with the old
+                    // control, while the draft survives and still holds the newest text.
+                    if !edited && !has_max_entries_draft() {
                         log_debug!(
                             "[settings] numeric field {field:?} untouched on end editing; not persisted"
                         );
                         return;
                     }
-                    write_text_field_config(field, value, true);
-                    persist_config_now();
-                    log_debug!(
-                        "[settings] numeric field {:?} committed on end editing",
-                        field
-                    );
+                    if !commit_max_entries_draft() {
+                        // Invalid, out of range or unchanged: never commit it; show the committed value.
+                        restore_max_entries_field();
+                    }
                 }
-                None => {
-                    // The edit session is over either way, so the bit does not outlive it.
-                    let _ = take_edited_field(&EDITED_TEXT_FIELDS, field);
-                    // Do not commit invalid values; restore the last effective config value.
-                    let cfg = CONFIG.read().unwrap().clone();
-                    let text = match field {
-                        TextField::CornerRadius => cfg.appearance.corner_radius.to_string(),
-                        TextField::ClipboardMaxEntries => cfg.clipboard.max_entries.to_string(),
-                    };
-                    with_settings_ui(|ui| {
-                        if let Some(u) = ui.as_ref() {
-                            let ctrl = match field {
-                                TextField::CornerRadius => u.corner_radius,
-                                TextField::ClipboardMaxEntries => u.clipboard_max_entries,
-                            };
-                            set_field(ctrl, text);
+                TextField::CornerRadius => {
+                    if !edited {
+                        log_debug!(
+                            "[settings] numeric field {field:?} untouched on end editing; not persisted"
+                        );
+                        return;
+                    }
+                    match parse_text_field(field) {
+                        Some((value, _)) => {
+                            write_text_field_config(field, value);
+                            persist_config_now();
                         }
-                    });
+                        None => {
+                            let cfg = CONFIG.read().unwrap().clone();
+                            with_settings_ui(|ui| {
+                                if let Some(u) = ui.as_ref() {
+                                    set_field(
+                                        u.corner_radius,
+                                        cfg.appearance.corner_radius.to_string(),
+                                    );
+                                }
+                            });
+                        }
+                    }
                 }
             }
+            log_debug!(
+                "[settings] numeric field {:?} finished on end editing",
+                field
+            );
         }
     });
 }
@@ -1239,6 +1014,21 @@ pub(crate) extern "C" fn on_control_text_did_end_editing(
 enum TextField {
     CornerRadius,
     ClipboardMaxEntries,
+}
+
+/// The numeric field's text as typed, whatever it holds (a null control -> None).
+unsafe fn text_field_text(field: TextField) -> Option<String> {
+    with_settings_ui(|ui| {
+        let u = ui.as_ref()?;
+        let ctrl = match field {
+            TextField::CornerRadius => u.corner_radius,
+            TextField::ClipboardMaxEntries => u.clipboard_max_entries,
+        };
+        if ctrl.is_null() {
+            return None;
+        }
+        Some(nsstring_to_rust(msg_send![ctrl, stringValue]))
+    })
 }
 
 unsafe fn text_field_of(obj: *mut AnyObject) -> Option<TextField> {
@@ -1261,7 +1051,13 @@ unsafe fn parse_text_field(field: TextField) -> Option<(TextFieldValue, String)>
         let u = ui.as_ref()?;
         let (ctrl, bounds): (*mut AnyObject, (f64, f64)) = match field {
             TextField::CornerRadius => (u.corner_radius, (0.0, 500.0)),
-            TextField::ClipboardMaxEntries => (u.clipboard_max_entries, (1.0, 100.0)),
+            TextField::ClipboardMaxEntries => (
+                u.clipboard_max_entries,
+                (
+                    crate::config::CLIPBOARD_MAX_ENTRIES_MIN as f64,
+                    crate::config::CLIPBOARD_MAX_ENTRIES_MAX as f64,
+                ),
+            ),
         };
         let raw = nsstring_to_rust(msg_send![ctrl, stringValue]);
         let value = match field {
@@ -1288,11 +1084,11 @@ enum TextFieldValue {
 
 /// One bit per numeric field, set by a real keystroke and consumed by the commit on end editing.
 ///
-/// The distinction matters because `on_control_text_did_change` already wrote a valid keystroke into
-/// `CONFIG`, so "did this field change?" cannot tell the two cases apart. What can is whether the user ever
-/// typed into the field at all: the prewarmed settings window takes AppKit's automatic initial first
-/// responder, so the first real open resigns a field nobody touched, and committing that would rewrite
-/// `config.toml` on every open.
+/// The distinction matters because "did this field change?" cannot tell a user's edit from AppKit
+/// machinery: the prewarmed settings window takes the automatic initial first responder, so the first
+/// real open resigns a field nobody touched, and committing that would rewrite `config.toml` on every
+/// open. A content rebuild clears the bit with the old control; the draft is what still proves the
+/// user typed something after that (see `has_max_entries_draft`).
 static EDITED_TEXT_FIELDS: AtomicU32 = AtomicU32::new(0);
 
 fn text_field_bit(field: TextField) -> u32 {
@@ -1313,8 +1109,10 @@ pub(super) fn note_text_fields_rebuilt() {
     EDITED_TEXT_FIELDS.store(0, Ordering::SeqCst);
 }
 
-/// Write a valid numeric value into the in-memory CONFIG.
-fn write_text_field_config(field: TextField, value: TextFieldValue, apply_runtime: bool) {
+/// Write a committed numeric value into the in-memory CONFIG and apply it: this is the path where
+/// the entry limit's destructive trim runs, so only a completed edit (end editing, or a window
+/// close with a pending draft) may call it.
+fn write_text_field_config(field: TextField, value: TextFieldValue) {
     let old_cfg = CONFIG.read().unwrap().clone();
     let mut cfg = old_cfg.clone();
     match (field, value) {
@@ -1325,9 +1123,7 @@ fn write_text_field_config(field: TextField, value: TextFieldValue, apply_runtim
     if let Ok(mut w) = CONFIG.write() {
         *w = cfg.clone();
     }
-    if apply_runtime {
-        apply_config_change(&old_cfg, &cfg, ConfigChangeSource::Settings);
-    }
+    apply_config_change(&old_cfg, &cfg, ConfigChangeSource::Settings);
 }
 
 /// Freeze or unfreeze all mouse controls below the enable_mouse switch based on its state.
@@ -1646,7 +1442,6 @@ pub(super) unsafe fn update_clipboard_controls_enabled(ui: &SettingsUi) {
     for &ctrl in &[
         ui.clipboard_paused,
         ui.clipboard_shortcut,
-        ui.clipboard_pin_follow,
         ui.clipboard_picker_placement,
         ui.clipboard_clear_on_quit,
         ui.clipboard_separate_clear_all,
@@ -1871,25 +1666,6 @@ pub(crate) extern "C" fn handle_clipboard_enabled_toggle(
     });
 }
 
-/// Callback for the Key Bindings master switch: apply it, then freeze or unfreeze the binding rows
-/// and the add row.
-pub(crate) extern "C" fn handle_key_bindings_toggle(
-    _self: *mut c_void,
-    _cmd: Sel,
-    _sender: *mut c_void,
-) {
-    callback_guard::void("handle_key_bindings_toggle", || {
-        apply_control_field(ControlField::KeyBindingsEnabled);
-        unsafe {
-            with_settings_ui(|ui| {
-                if let Some(u) = ui.as_ref() {
-                    super::bindings::update_binding_controls_enabled(u);
-                }
-            });
-        }
-    });
-}
-
 /// Refresh top-level service switches when they are changed from the status-bar menu.
 pub(crate) fn refresh_service_controls_from_config() {
     let cfg = CONFIG.read().unwrap().clone();
@@ -1902,15 +1678,12 @@ pub(crate) fn refresh_service_controls_from_config() {
                 (u.windows_enabled, cfg.windows.enabled),
                 (u.enable_mouse, cfg.mouse.enabled),
                 (u.clipboard_enabled, cfg.clipboard.enabled),
-                (u.key_bindings_enabled, cfg.key_bindings.enabled),
-                (u.keystroke_display_enabled, cfg.keystroke_display.enabled),
             ] {
                 let _: () = msg_send![ctrl, setState: if value { 1isize } else { 0isize }];
             }
             update_windows_controls_enabled(u);
             update_mouse_controls_enabled(u);
             update_clipboard_controls_enabled(u);
-            super::bindings::update_binding_controls_enabled(u);
         });
     }
 }
@@ -1983,49 +1756,6 @@ pub(crate) fn refresh_switcher_keystroke_and_mouse_controls_from_config() {
                 let _: () = msg_send![control, setState: if on { 1isize } else { 0isize }];
             }
 
-            let _: () = msg_send![
-                u.keystroke_display_enabled,
-                setState: if cfg.keystroke_display.enabled { 1isize } else { 0isize }
-            ];
-            let mode_idx: isize = match cfg.keystroke_display.mode.as_str() {
-                "shortcuts" => 1,
-                "commands" => 2,
-                _ => 0,
-            };
-            let _: () = msg_send![u.keystroke_display_mode, selectItemAtIndex: mode_idx];
-            let tap_idx: isize = if cfg.keystroke_display.tap_level == "hid" {
-                1
-            } else {
-                0
-            };
-            let _: () = msg_send![u.keystroke_display_tap_level, selectItemAtIndex: tap_idx];
-            let display_position_idx = super::KEYSTROKE_DISPLAY_POSITION_VALUES
-                .iter()
-                .position(|mode| *mode == cfg.keystroke_display.display_position)
-                .unwrap_or(1) as isize;
-            let _: () = msg_send![
-                u.keystroke_display_position,
-                selectItemAtIndex: display_position_idx
-            ];
-            let initial_position_idx = super::KEYSTROKE_DISPLAY_INITIAL_POSITION_VALUES
-                .iter()
-                .position(|edge| *edge == cfg.keystroke_display.initial_position)
-                .unwrap_or(1) as isize;
-            let _: () = msg_send![
-                u.keystroke_display_initial_position,
-                selectItemAtIndex: initial_position_idx
-            ];
-            // The cap slider follows a reload or a defaults restore like every other control.
-            let max_extent = crate::config::keystroke_display_max_extent_percent_snap(
-                cfg.keystroke_display.max_extent_percent,
-            );
-            let _: () =
-                msg_send![u.keystroke_display_max_extent, setIntegerValue: max_extent as isize];
-            super::page_builder::set_max_extent_readout(
-                u.keystroke_display_max_extent_value,
-                max_extent,
-            );
-
             let thumbnail_idx: isize = if cfg.layout.thumbnails_enabled { 1 } else { 0 };
             let _: () = msg_send![u.thumbnails_enabled, selectItemAtIndex: thumbnail_idx];
             // The size popup has to follow a reload in place as well: the overlay reads the new
@@ -2059,29 +1789,17 @@ pub(crate) fn refresh_switcher_keystroke_and_mouse_controls_from_config() {
             // The pushback: selection after pinning, and where the picker opens on its screen, both
             // follow an external edit or a defaults restore like every other control -- the next
             // summon already uses the new value, and the open page must not claim otherwise.
-            let pin_follow_idx: isize = if cfg.clipboard.pin_follow_selection {
-                0
-            } else {
-                1
-            };
-            let _: () = msg_send![u.clipboard_pin_follow, selectItemAtIndex: pin_follow_idx];
             let placement_idx = picker_placement_index(&cfg.clipboard.picker_placement);
             let _: () = msg_send![u.clipboard_picker_placement, selectItemAtIndex: placement_idx];
-            // The finder menu page follows a reload or a defaults restore like every other page:
-            // switches, layout popup, status line and the master-switch freeze.
-            fill_finder_menu_controls(u, &cfg);
             // The display mode may have just changed: recompute the thumbnail-only pair.
             update_display_mode_dependent_visibility(u);
-            // Key bindings: an external change (a menu toggle, a reloaded file) has to reach the
-            // list. The sync rebuilds the rows only when the list's shape changed, so flipping a
-            // row's switch from its own action does not destroy the control mid-action.
-            super::bindings::sync_from_config(u, &cfg);
         });
     }
     // Outside the borrow (the refill re-borrows the settings slot): if the mouse page is the one on screen,
     // fill it from the reloaded config -- including the mapping rows and the device popup, which the old
     // in-place patch skipped while it still marked the page clean.
-    super::materialize_mouse_page_if_visible();
+    let snapshot = crate::mouse::device::snapshot();
+    super::materialize_mouse_page_if_visible(&snapshot);
 }
 
 /// Mapping from popup-item index to DeviceKey (1:1 with popup items), used by
@@ -2097,28 +1815,16 @@ static DEVICE_POPUP_KEYS: Mutex<Vec<crate::mouse::device::DeviceKey>> = Mutex::n
 ///
 /// With no devices connected, clears the selection (edits the "All Mice" base layer).
 /// Recalibrated on every settings open, so hot-plug (device add/remove) is handled naturally.
-pub(super) fn ensure_selected_device() {
-    let connected = crate::mouse::device::connected_devices();
-    let cur = current_selected_device();
-
-    if connected.is_empty() {
-        // No device connected: clear the selection (edits the "All Mice" base layer).
-        *SELECTED_DEVICE.lock().unwrap() = Some(None);
-        return;
-    }
-
-    // Keep the current device if it's still connected; otherwise (uninitialized or unplugged)
-    // fall back to the first device.
-    let still_connected = cur
-        .map(|c| {
-            connected
-                .iter()
-                .any(|d| d.vendor_id == c.0 && d.product_id == c.1)
-        })
-        .unwrap_or(false);
-    if !still_connected {
-        let first = &connected[0];
-        *SELECTED_DEVICE.lock().unwrap() = Some(Some((first.vendor_id, first.product_id)));
+pub(super) fn ensure_selected_device(snapshot: &crate::mouse::device::DeviceSnapshot) {
+    let connected = crate::mouse::device::devices_with_virtual(snapshot);
+    let next = crate::mouse::device::selection_after_refresh(
+        current_selected_device(),
+        &connected,
+        snapshot.status,
+    );
+    // None = the list is not an answer (still loading, or the query failed): keep the user's choice.
+    if let Some(next) = next {
+        *SELECTED_DEVICE.lock().unwrap() = Some(next);
     }
 }
 
@@ -2154,18 +1860,38 @@ pub(super) fn device_info_caption(device: Option<&crate::mouse::device::DeviceId
     }
 }
 
-pub(super) fn device_info_caption_for_key(key: Option<crate::mouse::device::DeviceKey>) -> String {
-    let connected = crate::mouse::device::connected_devices();
+pub(super) fn device_info_caption_for_key(
+    snapshot: &crate::mouse::device::DeviceSnapshot,
+    key: Option<crate::mouse::device::DeviceKey>,
+) -> String {
+    let connected = crate::mouse::device::devices_with_virtual(snapshot);
     let device = key.and_then(|key| {
         connected
             .iter()
             .find(|device| (device.vendor_id, device.product_id) == key)
     });
-    device_info_caption(device)
+    match device {
+        Some(device) => device_info_caption(Some(device)),
+        None => t(empty_device_list_key(snapshot.status)),
+    }
 }
 
-pub(super) unsafe fn rebuild_device_popup(ui: &SettingsUi) {
-    let connected = crate::mouse::device::connected_devices();
+/// What an empty device list means, which is not always "no device is connected": a list that has
+/// not been queried yet, or whose query failed, is not an answer and must say so instead.
+pub(super) fn empty_device_list_key(status: crate::mouse::device::SnapshotStatus) -> &'static str {
+    use crate::mouse::device::SnapshotStatus;
+    match status {
+        SnapshotStatus::NotQueried => "settings.devices_loading",
+        SnapshotStatus::Failed => "settings.devices_unavailable",
+        SnapshotStatus::Ready => "settings.no_device_detected",
+    }
+}
+
+pub(super) unsafe fn rebuild_device_popup(
+    ui: &SettingsUi,
+    snapshot: &crate::mouse::device::DeviceSnapshot,
+) {
+    let connected = crate::mouse::device::devices_with_virtual(snapshot);
     let cur = current_selected_device();
 
     // Build the popup items and the key mapping: devices only.
@@ -2194,14 +1920,16 @@ pub(super) unsafe fn rebuild_device_popup(ui: &SettingsUi) {
     } else {
         // Keep one explicit, non-selectable status item when the list is empty so the popup
         // does not look like a failed or incomplete load.
-        let ns = make_nsstring(&t("settings.no_device_detected"));
+        let ns = make_nsstring(&t(empty_device_list_key(snapshot.status)));
         let _: () = msg_send![ui.device_indicator, addItemWithTitle: ns];
         CFRelease(ns as *const c_void);
     }
+    // The caption follows the same status decision as the status item above: a list that is still
+    // being read, or whose query failed, must not be captioned "no device detected".
     let caption = keys
         .get(sel_idx)
-        .map(|key| device_info_caption_for_key(Some(*key)))
-        .unwrap_or_else(|| device_info_caption(None));
+        .map(|key| device_info_caption_for_key(snapshot, Some(*key)))
+        .unwrap_or_else(|| t(empty_device_list_key(snapshot.status)));
     if !ui.device_info_caption.is_null() {
         set_field(ui.device_info_caption, &caption);
     }
@@ -2216,7 +1944,7 @@ pub(super) unsafe fn rebuild_device_popup(ui: &SettingsUi) {
 /// immediately without OK or reopening. The rebuild restores the selection from the in-memory
 /// SELECTED_DEVICE, so unsaved choices survive. No-op when the window isn't open (it is
 /// rebuilt on next open via load_settings_values anyway).
-pub(crate) fn refresh_device_popup_if_open() {
+pub(crate) fn refresh_device_popup_if_open(snapshot: &crate::mouse::device::DeviceSnapshot) {
     // The device list is an input of the mouse page, and this path only rebuilds the popup -- and only
     // while the window is visible. A hot-plug with the window hidden must still invalidate the page, or the
     // next open would show the device list it had before the change.
@@ -2226,7 +1954,7 @@ pub(crate) fn refresh_device_popup_if_open() {
             if let Some(u) = ui.as_ref() {
                 let visible: bool = msg_send![u.window, isVisible];
                 if visible {
-                    rebuild_device_popup(u);
+                    rebuild_device_popup(u, snapshot);
                 }
             }
         });
@@ -2249,13 +1977,17 @@ pub(crate) extern "C" fn handle_device_changed(_self: *mut c_void, _cmd: Sel, se
         // touch it).
         let cfg = CONFIG.read().unwrap().clone();
         let resolved = resolve_selected_from(&cfg);
+        let snapshot = crate::mouse::device::snapshot();
         unsafe {
             with_settings_ui(|ui_guard| {
                 if let Some(u) = ui_guard.as_mut() {
                     if !u.device_info_caption.is_null() {
-                        set_field(u.device_info_caption, device_info_caption_for_key(new_dev));
+                        set_field(
+                            u.device_info_caption,
+                            device_info_caption_for_key(&snapshot, new_dev),
+                        );
                     }
-                    fill_mouse_device_controls(u, &resolved);
+                    fill_mouse_device_controls(u, &resolved, &snapshot);
                     // Keep the user's current enable_mouse state; only recompute freeze + visibility.
                     update_mouse_controls_enabled(u);
                     update_mode_dependent_visibility(u);
@@ -2950,8 +2682,9 @@ mod tests {
     }
 
     use super::{
-        checked_ids, clipboard_delete_dependent_visibility_from_config, smooth_slider_display,
-        smooth_slider_value, take_edited_field, text_field_bit, Config, Ordering, TextField,
+        clipboard_delete_dependent_visibility_from_config, committed_limit_change,
+        max_entries_field_text, set_max_entries_draft, smooth_slider_display, smooth_slider_value,
+        take_edited_field, take_max_entries_draft, text_field_bit, Config, Ordering, TextField,
     };
 
     #[test]
@@ -2992,35 +2725,37 @@ mod tests {
         assert!(take_edited_field(&mask, TextField::ClipboardMaxEntries));
     }
 
-    /// The Finder Menu's vec-backed fields keep the catalog order however the boxes were ticked:
-    /// the menu renders the stored vec as its item order, so click order must never leak into it.
     #[test]
-    fn finder_menu_checked_ids_keep_catalog_order() {
-        let file_types = ["md", "txt", "json"];
+    fn a_typed_limit_is_a_change_only_against_the_committed_value() {
+        // Typing 20 over a committed 50 must be a real change: that is what makes the commit raise
+        // `clipboard_max_entries` and trim the history at once. The case this guards: the keystroke
+        // used to write 20 into CONFIG, so the commit compared 20 with 20 and the trim never ran.
+        assert_eq!(committed_limit_change(50, "20"), Some(20));
+        assert_eq!(committed_limit_change(50, "500"), Some(500));
+        // The same number is not a change: no apply, no rewrite, no trim.
+        assert_eq!(committed_limit_change(50, "50"), None);
         assert_eq!(
-            checked_ids(file_types, &[true, false, true]),
-            vec!["md".to_string(), "json".to_string()]
+            committed_limit_change(50, " 50 "),
+            None,
+            "the parse trims, so this is the same number"
         );
-        assert!(checked_ids(file_types, &[false, false, false]).is_empty());
-        // A states slice of a different length cannot invent or add ids.
-        assert_eq!(checked_ids(["md"], &[true, true]), vec!["md".to_string()]);
-        assert_eq!(
-            checked_ids(file_types, &[true, false]),
-            vec!["md".to_string()]
-        );
-        // Bundle ids go through the same function, so terminal order is the catalog order too.
-        let terminals: Vec<&str> = crate::finder_menu::terminals()
-            .iter()
-            .map(|spec| spec.bundle_id)
-            .collect();
-        let states: Vec<bool> = (0..terminals.len()).map(|index| index % 2 == 0).collect();
-        let expected: Vec<String> = terminals
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| index % 2 == 0)
-            .map(|(_, bundle_id)| bundle_id.to_string())
-            .collect();
-        assert_eq!(checked_ids(terminals.iter().copied(), &states), expected);
+        // Out of range and not-a-number apply nothing.
+        assert_eq!(committed_limit_change(50, "0"), None);
+        assert_eq!(committed_limit_change(50, "501"), None);
+        assert_eq!(committed_limit_change(50, "many"), None);
+        assert_eq!(committed_limit_change(50, ""), None);
+    }
+
+    #[test]
+    fn the_draft_keeps_the_newest_text_even_when_it_is_no_longer_valid() {
+        // 500 -> delete a digit (50, valid) -> type 1 (501, invalid): closing the window must not
+        // commit the older 50 and trim the history to it. The draft holds the LATEST text, so the
+        // commit sees an invalid value and applies nothing.
+        set_max_entries_draft("50");
+        set_max_entries_draft("501");
+        assert_eq!(max_entries_field_text(), "501");
+        assert_eq!(committed_limit_change(500, "501"), None);
+        let _ = take_max_entries_draft();
     }
 
     #[test]
@@ -3082,10 +2817,10 @@ mod tests {
             !found.contains(&"ub"),
             "a doc-comment continuation must not parse as a variant: {found:?}"
         );
-        assert!(found.contains(&"Theme") && found.contains(&"FinderMenuCopyPath"));
+        assert!(found.contains(&"Theme") && found.contains(&"ClipboardPickerPlacement"));
         assert!(
-            found.contains(&"FinderMenuNewFileType"),
-            "a tuple variant counts"
+            found.contains(&"ClipboardMaxEntries"),
+            "a plain variant counts"
         );
         variants.sort();
         variants.dedup();

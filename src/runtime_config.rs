@@ -53,11 +53,11 @@ struct ChangeFlags {
     // summoned -- the rule the pointer-relative placement has always followed -- so this only has to
     // reach an open Settings page; the next summon reads it.
     clipboard_picker_placement: bool,
-    // The binding list or either group switch changed: the engine republishes its table and starts
-    // or stops the tap. The two legacy switches (which used to own a tap each) are covered by this
-    // one flag: one engine now serves both groups.
-    key_bindings: bool,
-    keystroke_display: bool,
+    // The entry limit changed. Lowering it trims the history NOW rather than on the next copy (the
+    // settings field's commit is where a destructive limit takes effect), and an open settings page
+    // has to show the committed number. Deliberately not tied to `startup`: the load path trims the
+    // merged history on its own, and this branch would only ever run against an empty one.
+    clipboard_max_entries: bool,
     updates: bool,
     // Any of the four in-panel action switches changed: the panel's published key snapshot has to
     // be rebuilt, or the tap keeps claiming (or ignoring) the old chord set.
@@ -66,9 +66,6 @@ struct ChangeFlags {
     // toggling the icon must not re-register the app with the system, and a login-item change must
     // not restyle the status item.
     menu_bar_icon: bool,
-    // Any Finder Menu field changed. The extension renders a model the main app pushes, so it has
-    // to be broadcast; an open Settings page has to follow in place like any other section.
-    finder_menu: bool,
 }
 
 /// Whether an already-open settings window has to re-read the config in place after this change.
@@ -91,10 +88,7 @@ fn needs_in_place_control_sync(flags: &ChangeFlags) -> bool {
         || flags.clipboard_image_rows
         || flags.clipboard_paused
         || flags.clipboard_picker_placement
-        || flags.keystroke_display
         || flags.mouse
-        || flags.key_bindings
-        || flags.finder_menu
 }
 
 /// Appearance fields that, when they change, require rebuilding the settings content: the window's
@@ -157,8 +151,7 @@ fn change_flags(old: &Config, new: &Config, source: ConfigChangeSource) -> Chang
         clipboard_image_rows: startup || old.clipboard.image_rows != new.clipboard.image_rows,
         clipboard_picker_placement: startup
             || old.clipboard.picker_placement != new.clipboard.picker_placement,
-        key_bindings: startup || old.key_bindings != new.key_bindings,
-        keystroke_display: startup || old.keystroke_display != new.keystroke_display,
+        clipboard_max_entries: old.clipboard.max_entries != new.clipboard.max_entries,
         updates: startup
             || old.updates.automatically_check != new.updates.automatically_check
             || old.updates.automatically_download != new.updates.automatically_download,
@@ -169,17 +162,16 @@ fn change_flags(old: &Config, new: &Config, source: ConfigChangeSource) -> Chang
             || old.windows.panel_quit_enabled != new.windows.panel_quit_enabled,
         // Not tied to `startup`: the main app's startup path already owns the first broadcast, and
         // the comparison is what makes an edit, a reload and a defaults restore reach the extension.
-        finder_menu: old.finder_menu != new.finder_menu,
     }
 }
 
 /// Whether this change can create or dissolve a reserved-chord collision: the switcher's modifier,
-/// the clipboard shortcut and the binding list are the three inputs the coordination reads.
+/// and the clipboard shortcut are the two inputs the coordination reads.
 ///
 /// Pure, so the wiring is assertable without running the side effects (the same shape as
 /// `needs_in_place_control_sync`).
 fn needs_reserved_shortcut_coordination(flags: &ChangeFlags) -> bool {
-    flags.modifier || flags.clipboard_shortcut || flags.key_bindings
+    flags.modifier || flags.clipboard_shortcut
 }
 
 /// Apply all runtime side effects for a new configuration in one pass.
@@ -293,7 +285,6 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
         unsafe {
             crate::overlay::apply_backdrop_material();
             crate::clipboard::apply_backdrop_material();
-            crate::keystroke_display::apply_backdrop_material();
         }
         // The settings content is not rebuilt for a material-only change: re-read the material and
         // glass-style controls and reflow the dependent row in place.
@@ -316,7 +307,7 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
         };
         crate::logger::reconfigure(level);
     }
-    if flags.clipboard_shortcut || flags.modifier || flags.key_bindings {
+    if flags.clipboard_shortcut || flags.modifier {
         // The settled chord, not the requested one: the coordination may have moved it.
         crate::event_monitor::set_clipboard_shortcut(&effective.clipboard.shortcut);
         crate::settings::refresh_clipboard_shortcut_control_from_config();
@@ -332,6 +323,14 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
         // An already-open settings window must re-read the switch too, or it shows the old
         // value while the picker header already follows the new one.
         crate::settings::refresh_clipboard_separate_clear_all_switch_from_config();
+    }
+    if flags.clipboard_max_entries {
+        // Lowering the limit is part of the change, not of the next copy: trim the history now, so
+        // the list the user sees is the list the app keeps. The refresh covers a limit that moved
+        // without the field (an edited config file, an import, a defaults restore); the field's own
+        // commit already shows what was typed.
+        crate::clipboard::enforce_entry_limit();
+        crate::settings::refresh_clipboard_max_entries_from_config();
     }
     if flags.windows_disabled {
         crate::overlay::reset_switcher();
@@ -386,7 +385,10 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
 
     if flags.mouse {
         crate::mouse::resolve::invalidate_cache();
-        crate::mouse::pointer::apply();
+        // Through the device lane: the write and the property snapshot the settings page reads back
+        // must not interleave with another apply (the lane owns both). It resolves the config itself,
+        // so the cache invalidation above is what it sees.
+        crate::mouse::device::request_pointer_reapply();
         if old.mouse.enabled != new.mouse.enabled || matches!(source, ConfigChangeSource::Startup) {
             if crate::mouse::effective_enabled() {
                 crate::mouse::start();
@@ -453,32 +455,6 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
         }
     }
 
-    // The panel's action switches change whether the tap must run at all, so they belong to the
-    // SAME branch as the binding switches: publishing a snapshot that claims chords while the tap
-    // is not running makes the switches look live while the keys still go to the app.
-    if flags.key_bindings || flags.modifier || flags.clipboard_shortcut || flags.panel_actions {
-        // Publish first, then start: a tap that begins between the two must never read a stale
-        // table. The published config is the settled one, so a binding that had to yield is gone
-        // from the table as well. Stopping with both groups off is the graceful direction.
-        crate::key_bindings::publish(&effective);
-        if crate::key_bindings::enabled_in(&effective)
-            || crate::panel_actions::configured_in(&effective)
-        {
-            crate::key_bindings::start();
-        } else if !matches!(source, ConfigChangeSource::Startup) {
-            crate::key_bindings::stop();
-        }
-        // The tolerated hold modifier follows the trigger mode, so a mode change republishes too.
-        let visible = crate::with_tab_state(|state_opt| {
-            state_opt
-                .as_ref()
-                .is_some_and(|state| state.visible || state.pending_first_show)
-        });
-        crate::overlay::publish_panel_snapshot(visible);
-    }
-    if flags.keystroke_display {
-        crate::keystroke_display::apply_config_change(old, new);
-    }
     if flags.panel_actions {
         // Rebuild the tap-visible chord set. Visibility is read live here rather than cached: a
         // switch flipped while the panel is open must take effect on the very next key.
@@ -492,13 +468,6 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
     if flags.updates {
         crate::updater::set_automatic_checks(new.updates.automatically_check);
         crate::updater::set_automatic_downloads(new.updates.automatically_download);
-    }
-    // The menu model carries final titles, so a locale change has to rebuild it even though no
-    // finder_menu field changed: the extension would otherwise keep the previous language.
-    if flags.finder_menu || flags.locale {
-        // The extension renders the model the main app owns: push the rebuilt one so the next
-        // context menu reflects the new settings, without waiting for a restart.
-        crate::finder_menu::broadcast_model();
     }
 
     // Keep the status-bar service toggles current for changes made in Settings or by reload.
@@ -590,9 +559,35 @@ mod tests {
         let mut new = old.clone();
         new.mouse.enabled = true;
         new.clipboard.enabled = true;
-        new.key_bindings.enabled = true;
         let flags = change_flags(&old, &new, ConfigChangeSource::Settings);
-        assert!(flags.mouse && flags.clipboard_enabled && flags.key_bindings);
+        assert!(flags.mouse && flags.clipboard_enabled);
+    }
+
+    /// The entry limit is its own flag: a change only to it must reach the branch that trims the
+    /// history immediately (and refreshes an open settings page), without waking the clipboard
+    /// gate, the shortcut recorder or any other clipboard surface.
+    #[test]
+    fn a_clipboard_max_entries_change_is_detected_alone() {
+        let old = Config::default();
+        let mut lower = old.clone();
+        lower.clipboard.max_entries = 20;
+        let flags = change_flags(&old, &lower, ConfigChangeSource::Settings);
+        assert!(flags.clipboard_max_entries, "a lowered limit is a change");
+        assert!(!flags.clipboard_enabled);
+        assert!(!flags.clipboard_shortcut);
+        assert!(!flags.clipboard_paused);
+        assert!(!flags.clipboard_image_rows);
+
+        // Raising it is the same flag: the history is not trimmed, but an open page must show the
+        // committed number.
+        let mut higher = old.clone();
+        higher.clipboard.max_entries = 300;
+        assert!(change_flags(&old, &higher, ConfigChangeSource::Settings).clipboard_max_entries);
+
+        // A different clipboard field must not raise it.
+        let mut other = old.clone();
+        other.clipboard.image_rows = 3;
+        assert!(!change_flags(&old, &other, ConfigChangeSource::Settings).clipboard_max_entries);
     }
 
     /// A panel-material change must not rebuild the settings content -- the material's only
@@ -700,33 +695,10 @@ mod tests {
         assert!(needs_reserved_shortcut_coordination(&flags_for(|cfg| {
             cfg.clipboard.shortcut = "cmd+shift+v".into()
         })));
-        assert!(needs_reserved_shortcut_coordination(&flags_for(|cfg| {
-            cfg.key_bindings.items.as_mut().unwrap()[0].trigger = "option+j".into()
-        })));
         // An unrelated change must not pay for it.
         assert!(!needs_reserved_shortcut_coordination(&flags_for(|cfg| {
             cfg.appearance.theme = "dark".into()
         })));
-    }
-
-    #[test]
-    fn binding_changes_are_detected_for_switches_and_list_edits() {
-        let old = Config::default();
-        for mutate in [
-            (|cfg: &mut Config| cfg.key_bindings.enabled = true) as fn(&mut Config),
-            |cfg: &mut Config| {
-                cfg.key_bindings.items.as_mut().unwrap()[0].enabled = false;
-            },
-            |cfg: &mut Config| {
-                cfg.key_bindings.items.as_mut().unwrap()[0].trigger = "option+j".into();
-            },
-        ] {
-            let mut new = old.clone();
-            mutate(&mut new);
-            let flags = change_flags(&old, &new, ConfigChangeSource::Settings);
-            assert!(flags.key_bindings, "a binding change was not detected");
-        }
-        assert!(!change_flags(&old, &old.clone(), ConfigChangeSource::Settings).key_bindings);
     }
 
     #[test]
@@ -780,8 +752,7 @@ mod tests {
             !flags.thumbnails
                 && !flags.focused_thumbnail_prewarm
                 && !flags.modifier
-                && !flags.mouse
-                && !flags.keystroke_display,
+                && !flags.mouse,
             "no other service changed"
         );
         assert!(
@@ -823,59 +794,6 @@ mod tests {
 
     /// Every Finder Menu field is detected on its own: the extension only learns about a change
     /// when the model is broadcast, and an open Settings page must follow in place.
-    #[test]
-    fn finder_menu_changes_broadcast_the_model_and_sync_the_open_page() {
-        let old = Config::default();
-        let mutate = |f: fn(&mut Config)| {
-            let mut new = old.clone();
-            f(&mut new);
-            new
-        };
-        // The default copy_path is on, so turning it off is the change.
-        let copy_path_off = mutate(|cfg| cfg.finder_menu.copy_path = false);
-        let cases = [
-            ("enabled", mutate(|cfg| cfg.finder_menu.enabled = true)),
-            (
-                "layout",
-                mutate(|cfg| cfg.finder_menu.layout = "flat".into()),
-            ),
-            ("copy path", copy_path_off),
-            (
-                "file types",
-                mutate(|cfg| {
-                    cfg.finder_menu
-                        .new_file_types
-                        .retain(|value| value != "json")
-                }),
-            ),
-            (
-                "terminals",
-                mutate(|cfg| {
-                    cfg.finder_menu.terminals =
-                        vec!["com.apple.Terminal".into(), "com.googlecode.iterm2".into()]
-                }),
-            ),
-        ];
-        for (label, new) in cases {
-            let flags = change_flags(&old, &new, ConfigChangeSource::Settings);
-            assert!(flags.finder_menu, "{label} must be detected");
-            assert!(
-                needs_in_place_control_sync(&flags),
-                "{label} must resync the open settings page"
-            );
-        }
-        assert!(!change_flags(&old, &old.clone(), ConfigChangeSource::Settings).finder_menu);
-    }
-
-    #[test]
-    fn keystroke_display_changes_are_detected_without_enabling_other_services() {
-        let old = Config::default();
-        let mut new = old.clone();
-        new.keystroke_display.enabled = true;
-        let flags = change_flags(&old, &new, ConfigChangeSource::Settings);
-        assert!(flags.keystroke_display);
-        assert!(!flags.mouse && !flags.clipboard_enabled && !flags.key_bindings);
-    }
     /// A reload that changes ONLY `layout.show_app_name_in_cards` must still ask for an in-place
     /// refresh, or an open settings window keeps showing the old switch state while the cards
     /// follow the new value.

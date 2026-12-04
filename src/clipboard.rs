@@ -74,7 +74,6 @@ mod paste_handback;
 mod pasteboard;
 mod persist;
 mod picker;
-mod pin;
 mod search;
 mod smoke;
 mod storage;
@@ -89,7 +88,6 @@ use notifications::*;
 use pasteboard::*;
 use persist::*;
 use picker::*;
-use pin::*;
 use search::*;
 use smoke::*;
 use storage::*;
@@ -115,13 +113,8 @@ pub(crate) use paste_handback::handback_in_flight;
 pub(crate) use paste_handback::note_external_app_activated;
 pub(crate) use persist::{clear_on_quit_enabled, discard_history_on_disk};
 pub(crate) use picker::{
-    on_clipboard_toggle, show_and_pin_for_menu, show_picker_detail_for_development,
-    show_picker_for_development,
+    on_clipboard_toggle, show_picker_detail_for_development, show_picker_for_development,
 };
-/// The frozen panel height while pinned, for the geometry assertions.
-pub(crate) use pin::frozen_height;
-/// Whether the panel-level pin is set, for the menu bar's mirrored check state.
-pub(crate) use pin::is_pinned;
 pub(crate) use smoke::{set_smoke_mode, smoke_runner};
 pub(crate) use text_style::refresh_localized_ui;
 pub(crate) use text_style::update_clear_action_labels;
@@ -344,7 +337,7 @@ const PICKER_MAX_HEIGHT: f64 = 580.0;
 /// the picker's minimum height for regular lists.
 const PICKER_MIN_HEIGHT: f64 = 280.0;
 /// List-only width from clipboard-v2.html. Expanded geometry is owned by picker_layout.
-const PICKER_W: f64 = 640.0;
+const PICKER_W: f64 = 470.0;
 /// Uniform single-line row height from the design.
 const ROW_H: f64 = 40.0;
 /// Detail body line height, computed from the font the text view actually uses so NSTextView's
@@ -417,7 +410,7 @@ const GROUP_LABEL_PAD: f64 = 8.0;
 /// The header strip's top padding: the v2 mock's `.panel-head` padding-top (16px). The whole
 /// padding band is the panel's top drag surface (see `drag.rs`), so it also gives the top bar a
 /// blank target without reserving height for a handle that no longer exists.
-const TOP_PAD_Y: f64 = 16.0;
+const TOP_PAD_Y: f64 = 10.0;
 /// Pointer travel that separates a blank-area click from a panel drag: below it the press is a
 /// no-op (a blank region has no click action), above it the panel follows the pointer.
 const PICKER_DRAG_THRESHOLD: f64 = 4.0;
@@ -463,9 +456,9 @@ const FOOTER_H: f64 = 38.0;
 /// the window's bottom padding.
 const PAD_Y: f64 = 12.0;
 /// The footer's side padding: the mock's `.panel-foot` 20px.
-const FOOTER_PAD_X: f64 = 20.0;
+const FOOTER_PAD_X: f64 = 12.0;
 /// the footer shortcut groups' spacing.
-const FOOTER_GROUP_GAP: f64 = 16.0;
+const FOOTER_GROUP_GAP: f64 = 10.0;
 /// Horizontal breathing room a footer shortcut label's frame adds on top of the text it must
 /// hold. The frame is allocated before the font is assigned, so this slack is what keeps the
 /// label from wrapping out of its one-line-high field when the drawn font is the widest one the
@@ -485,7 +478,7 @@ const FOOTER_LABEL_HEIGHT_SLACK: f64 = 2.0;
 /// the text itself would have fit. Measured: "Tab" needs 28.37pt of cell for 20.37pt of text.
 const KBD_CELL_PADDING: f64 = 8.0;
 /// Width reserved for the footer's entry-count label. Bounded, not arbitrary: the count is at
-/// most three digits (`clipboard.max_entries` is validated to 1..=100) and every locale's
+/// most three digits (`clipboard.max_entries` is validated to 1..=500) and every locale's
 /// template is "{count} 个项目" / "{count} items", whose widest form measures 59.9pt at
 /// FONT_CAPTION. It is a ceiling, not a measurement: the shortcut legends are laid out
 /// right-to-left and must clear this label's right edge, so an oversized reservation silently
@@ -1279,6 +1272,7 @@ struct PickerTimingSummary {
 struct PickerRowsKey {
     history_signature: u64,
     filter: ClipFilter,
+    favorites: bool,
     query: String,
     show_source: bool,
     minute_bucket: u64,
@@ -1317,6 +1311,7 @@ fn picker_rows_key(
     PickerRowsKey {
         history_signature: revision,
         filter,
+        favorites: favorites_mode(),
         query: query.to_string(),
         show_source,
         minute_bucket: now_secs() / 60,
@@ -1505,6 +1500,61 @@ pub(super) static SEARCH_FIELD_SURFACE: MainThreadSlot<Option<ObjPtr>> =
 static SEARCH_CLEAR_HOVERED: AtomicBool = AtomicBool::new(false);
 /// The real click button over the hand-drawn ×; rendering remains in the cell.
 static SEARCH_CLEAR_BUTTON: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
+/// Whether the picker is showing the favorites page instead of the full history.
+static FAVORITES_MODE: AtomicBool = AtomicBool::new(false);
+/// Whether the footer's search field is expanded.
+static SEARCH_EXPANDED: AtomicBool = AtomicBool::new(false);
+/// The picker's showing generation: bumped on every show and hide, so a deferred outside-click
+/// dismissal queued against an older showing can never close the current one.
+static SHOWING: AtomicU64 = AtomicU64::new(0);
+static PENDING_OUTSIDE_CLICK: Mutex<Option<u64>> = Mutex::new(None);
+
+pub(super) fn set_pending_outside_click(generation: u64) {
+    *PENDING_OUTSIDE_CLICK.lock().unwrap() = Some(generation);
+}
+
+pub(super) fn take_pending_outside_click() -> Option<u64> {
+    PENDING_OUTSIDE_CLICK.lock().unwrap().take()
+}
+
+pub(super) fn showing_generation() -> u64 {
+    SHOWING.load(Ordering::SeqCst)
+}
+
+pub(super) fn begin_showing() -> u64 {
+    SHOWING.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub(super) fn showing_is_current(generation: u64) -> bool {
+    showing_generation() == generation
+}
+
+/// The footer's search-icon and star buttons (persistent chrome, rebuilt with the footer).
+pub(super) static SEARCH_TOGGLE_BUTTON: MainThreadSlot<Option<ObjPtr>> =
+    unsafe { MainThreadSlot::new(None) };
+pub(super) static FAVORITES_BUTTON: MainThreadSlot<Option<ObjPtr>> =
+    unsafe { MainThreadSlot::new(None) };
+
+pub(super) fn favorites_mode() -> bool {
+    FAVORITES_MODE.load(Ordering::SeqCst)
+}
+
+pub(super) fn set_favorites_mode(on: bool) {
+    FAVORITES_MODE.store(on, Ordering::SeqCst);
+}
+
+pub(super) fn search_expanded() -> bool {
+    SEARCH_EXPANDED.load(Ordering::SeqCst)
+}
+
+pub(super) fn set_search_expanded(on: bool) {
+    SEARCH_EXPANDED.store(on, Ordering::SeqCst);
+}
+
+/// The visible list for the current page: the query filter, then the favorites page's pin filter.
+pub(super) fn current_visible_indices(history: &[ClipEntry], query: &str) -> Vec<usize> {
+    model::visible_indices(history, query, favorites_mode())
+}
 /// The header's corner close button (persistent: the picker window is reused across summons).
 static PICKER_CLOSE_BUTTON: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
 /// The fixed header strip (search field, drag handle, settings and close buttons). Kept so the
@@ -1516,7 +1566,6 @@ static PICKER_OPTIONS_ORB: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadS
 /// popover, so a scenario that means "open settings" has to click this row instead.
 pub(super) static PICKER_SETTINGS_ROW: MainThreadSlot<Option<ObjPtr>> =
     unsafe { MainThreadSlot::new(None) };
-static PICKER_PIN_BUTTON: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
 /// The panel header's pause-recording orb (a real control, unlike the pin's check state).
 static PICKER_PAUSE_BUTTON: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
 /// The centered "magnifier + search hint" attributed string (hand-drawn; the field itself
@@ -1842,6 +1891,65 @@ pub(crate) fn refresh_clear_actions_after_config_change() {
         detail::dismiss_filter_popover();
     }
     text_style::update_clear_action_labels();
+}
+
+/// Apply a changed entry limit NOW instead of leaving it to the next copy.
+///
+/// Called from the config-change path on the main thread. Expired records go first, then the entries
+/// beyond the limit (their image cache files go too, unless a survivor still shares the hash); the
+/// history is rewritten so disk and memory agree, and an open picker rebuilds from the shorter list
+/// -- its selection is clamped there. When the entry the detail pane is showing is one that the trim
+/// or the expiry removed, the pane closes rather than keep presenting a deleted record.
+pub(crate) fn enforce_entry_limit() {
+    let max = max_entries();
+    let selection = picker_selection();
+    let mut history = CLIP_HISTORY.lock().unwrap();
+    // The entry the detail pane shows, by IDENTITY: expiry and the trim both move indices, so an
+    // index comparison would name a different record once anything ahead of it is gone.
+    let selected_entry = if selection == NO_SELECTION {
+        None
+    } else {
+        mapped_index(selection)
+            .and_then(|index| history.get(index))
+            .cloned()
+    };
+    let (expired, dropped) = trim_history_to_limit(&mut history, max, now_secs(), ttl_secs());
+    let changed = expired > 0 || dropped > 0;
+    // Carry the SELECTION with the entry as well: the list is rebuilt from the shorter history, and
+    // a clamped old index would land on a different record while the detail pane still showed the
+    // one the user had opened (its save button reads the selection, so it would save the wrong one).
+    let selected_display_index = if changed {
+        let query = with_clipboard_ui(|ui| ui.search_query.clone());
+        let filtered = current_visible_indices(&history, &query);
+        with_clipboard_ui(|ui| ui.filtered = filtered.clone());
+        selected_entry
+            .as_ref()
+            .and_then(|entry| display_index_of_entry(&history, &filtered, entry))
+    } else {
+        None
+    };
+    let snapshot = changed.then(|| history.clone());
+    drop(history);
+    if !changed {
+        return;
+    }
+    bump_history_revision();
+    // The snapshot is persisted EXACTLY: `save_history` would run expiry again, deleting records
+    // after the selection was positioned against them (and the detail's save target would move).
+    if let Some(snapshot) = snapshot {
+        save_history_snapshot(snapshot);
+    }
+    if let Some(index) = selected_display_index {
+        set_picker_selection(index);
+    } else if selected_entry.is_some() {
+        // The entry that was selected is gone (trimmed, expired, or no longer matching the search):
+        // keeping the pane open would present a record the list no longer offers.
+        hide_detail();
+    }
+    schedule_picker_refresh();
+    if dropped > 0 {
+        log_info!("[clip] trimmed {dropped} entries to the new limit ({max})");
+    }
 }
 /// The options popover view itself (built lazily by `toggle_filter_popover`).
 pub(super) static FILTER_POPOVER: MainThreadSlot<Option<ObjPtr>> =
@@ -2436,58 +2544,6 @@ mod tests {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use std::sync::Arc;
     #[test]
-    fn picker_header_separates_the_four_corner_controls() {
-        let (search, pause, options, pin, close) = picker_header_frames();
-        // The row is inset symmetrically from the strip's edges and all three buttons are square.
-        assert_eq!(search.origin.x, SEARCH_PAD_X);
-        assert_eq!(search.origin.y, TOP_PAD_Y);
-        assert_eq!(close.origin.x + close.size.width, PICKER_W - SEARCH_PAD_X);
-        assert_eq!(close.size.width, close.size.height);
-        // The header's `.orb` pair (options/pin) are equal 34pt circles; the close keeps its own
-        // smaller rect (`.close-btn` 30pt wide). The detail toggle lives on each row instead.
-        assert_eq!(options.size, pin.size);
-        assert_eq!(pin.size.width, PICKER_ORB_SIZE);
-        assert_eq!(close.size.width, PICKER_CLOSE_BTN_SIZE);
-        // Every control is clear of the one before it: the close button is never drawn over the
-        // pin, the pin never over the gear, the gear never over the query/⌘F keycap, and none of
-        // them overlap whichever label is longest. The pause orb is part of the same group and
-        // shares the orb metrics.
-        assert_eq!(pause.size, options.size);
-        assert!(search.origin.x + search.size.width < pause.origin.x);
-        assert!(pause.origin.x + pause.size.width < options.origin.x);
-        assert!(options.origin.x + options.size.width < pin.origin.x);
-        assert!(pin.origin.x + pin.size.width < close.origin.x);
-        // The three orbs are evenly spaced by the one gap constant, so the row reads as a group.
-        assert_eq!(
-            options.origin.x - (pause.origin.x + pause.size.width),
-            PICKER_CLOSE_BTN_GAP
-        );
-        assert_eq!(
-            pin.origin.x - (options.origin.x + options.size.width),
-            PICKER_CLOSE_BTN_GAP
-        );
-        assert_eq!(
-            close.origin.x - (pin.origin.x + pin.size.width),
-            PICKER_CLOSE_BTN_GAP
-        );
-        // All five stay inside the fixed strip (never over the filters row or the list).
-        let strip_bottom = header_strip_h();
-        for frame in [search, pause, options, pin, close] {
-            assert!(frame.origin.y + frame.size.height <= strip_bottom);
-        }
-        // The drag band is the WHOLE top bar: it sits in the top padding the strip already reserves
-        // (so it adds no height), spans the panel's full width, and ends exactly where the search row
-        // begins -- which is also why it cannot reach any of the three controls.
-        let band = picker_drag_band_frame();
-        assert_eq!(band.origin.x, 0.0);
-        assert_eq!(band.size.width, PICKER_W);
-        assert_eq!(band.origin.y + band.size.height, search.origin.y);
-        assert!(
-            band.size.height >= 12.0,
-            "the top drag band must stay a usable press target"
-        );
-    }
-    #[test]
     fn options_orb_dot_is_drawn_whole_inside_the_orb_s_circle() {
         let dot = options_orb_dot_frame();
         assert!(
@@ -3071,6 +3127,91 @@ mod tests {
         );
         assert!(cache_read_image(imgs[1].hash).is_some());
         assert!(cache_read_image(imgs[2].hash).is_some());
+    }
+    #[test]
+    fn trim_to_max_is_a_no_op_within_the_limit_and_reports_the_tail_it_drops() {
+        // The config-change path trims through this helper: it has to answer "how many went" so
+        // the caller can skip the disk rewrite when nothing did, and it must keep the newest
+        // entries (the tail is the oldest).
+        use super::trim_to_max;
+        let mut h = Vec::new();
+        for text in ["A", "B", "C", "D"] {
+            record_text(&mut h, text, 10);
+        }
+        assert_eq!(
+            trim_to_max(&mut h, 4),
+            0,
+            "within the limit nothing is dropped"
+        );
+        assert_eq!(
+            trim_to_max(&mut h, 2),
+            2,
+            "the tail is what the limit drops"
+        );
+        assert_eq!(texts(&h), vec!["D", "C"], "newest entries survive");
+    }
+    #[test]
+    fn the_limit_change_persists_the_history_it_positioned_the_selection_against() {
+        // `save_history` expires before writing. The limit path has already expired and trimmed in
+        // one transaction and positions the selection against that result; a second expiry inside
+        // the write could delete a record AFTER the positioning, and the index would again name a
+        // different entry than the detail pane shows. Asserted from the source, the same way the
+        // runtime path pins its settled fields: the write must be the exact snapshot.
+        let source = include_str!("clipboard.rs");
+        let start = source
+            .find("pub(crate) fn enforce_entry_limit")
+            .expect("the limit path is in this file");
+        let body = &source[start..];
+        let end = body.find("\n}").expect("a function body");
+        let body = &body[..end];
+        assert!(
+            body.contains("save_history_snapshot("),
+            "the limit path must persist its own snapshot"
+        );
+        assert!(
+            !body.contains("save_history()"),
+            "save_history() expires again after the selection was positioned"
+        );
+    }
+    #[test]
+    fn a_selection_carries_across_a_shorter_list_by_identity() {
+        // The selected entry must be found again after the records ahead of it are removed. The
+        // old display index (1, pointing at B) would name C in the shorter list -- and the detail
+        // pane's save action reads the selection, so it would save the wrong entry.
+        use super::{display_index_of_entry, same_clip_entry_identity};
+        let a = entry("A");
+        let b = entry("B");
+        let c = entry("C");
+        let old = vec![a.clone(), b.clone(), c.clone()];
+        let selected_entry = old[1].clone();
+        assert!(same_clip_entry_identity(&selected_entry, &b));
+        // A is expired, so the list is [B, C]; B now sits at display 0, not the old 1.
+        let shorter = vec![b.clone(), c];
+        let filtered: Vec<usize> = (0..shorter.len()).collect();
+        assert_eq!(
+            display_index_of_entry(&shorter, &filtered, &selected_entry),
+            Some(0)
+        );
+        // An entry that is gone has no position (the detail pane closes for it).
+        assert_eq!(display_index_of_entry(&shorter, &filtered, &a), None);
+    }
+    #[test]
+    fn an_expired_entry_does_not_hold_a_slot_against_the_cap() {
+        // Unpinning moves an entry to the front of the unpinned block and keeps its timestamp, so
+        // an EXPIRED record can sit ahead of a live one. Trimming before expiry would drop the live
+        // neighbour to keep the dead record, and the write that follows would delete the dead one
+        // too -- both records gone. The limit change expires first; this pins that order.
+        use super::trim_history_to_limit;
+        let now = 1_000_000u64;
+        let mut old = entry("old");
+        old.copied_at = Some(now - 86_400);
+        let mut new = entry("new");
+        new.copied_at = Some(now);
+        let mut h = vec![old, new];
+        let (expired, dropped) = trim_history_to_limit(&mut h, 1, now + 1, Some(30));
+        assert_eq!(expired, 1, "the old record is expired");
+        assert_eq!(dropped, 0, "the cap never had to drop a live entry");
+        assert_eq!(texts(&h), vec!["new"], "the live record survives");
     }
     #[test]
     fn text_record_trim_deletes_dropped_image_cache_files() {
@@ -5577,12 +5718,28 @@ mod tests {
         assert_eq!(constrained.panel_w, 884.0);
         let narrow = super::picker_layout(600.0, true);
         assert!(!narrow.split);
-        assert_eq!(narrow.panel_w, 584.0);
+        assert_eq!(narrow.panel_w, super::PICKER_W);
         assert_eq!(narrow.detail_w, narrow.panel_w);
         let collapsed = super::picker_layout(1440.0, false);
         assert!(!collapsed.split);
-        assert_eq!(collapsed.panel_w, 640.0);
+        assert_eq!(collapsed.panel_w, super::PICKER_W);
     }
+
+    /// The pane body enters inside an already-settled frame, so it is a micro-transition: pinning
+    /// both directions here is what keeps a "make the expand feel more deliberate" edit from
+    /// silently restoring the 380ms veil over content whose layout has already finished.
+    #[test]
+    fn detail_content_animates_with_the_fast_duration() {
+        let entrance = super::detail_animation_duration(true);
+        assert_eq!(entrance, crate::theme::ANIMATION_DURATION_FAST);
+        assert!(entrance < crate::theme::ANIMATION_DURATION_MEDIUM);
+        // The exit keeps the shared 0.75x rule rather than a duration of its own.
+        assert_eq!(
+            super::detail_animation_duration(false),
+            crate::theme::animation_exit_duration(crate::theme::ANIMATION_DURATION_FAST)
+        );
+    }
+
     /// The body rect is what the list and the in-pane detail take turns occupying: under the header
     /// strip, above the footer, the full width.
     #[test]
@@ -6274,23 +6431,19 @@ mod tests {
     fn toggle_pin_on_roundtrips_pinned_state() {
         use super::toggle_pin_on;
         let mut h = vec![entry("a"), entry("b"), entry("c")];
-        // Pin: the entry moves to the top of the pinned block; returns (true, new index 0).
+        // Favoriting flips the flag in place: the timeline position does not move.
         let (now_pinned, new_idx) = toggle_pin_on(&mut h, 1);
         assert!(now_pinned);
-        assert_eq!(new_idx, 0);
-        assert!(h[0].pinned);
-        assert_eq!(h[0].text, "b");
-        // Toggle again: unpin, to the top of the unpinned block (new index = right after
-        // the pinned block = 0 here).
-        let (now_pinned, new_idx) = toggle_pin_on(&mut h, 0);
+        assert_eq!(new_idx, 1);
+        assert!(h[1].pinned);
+        assert_eq!(texts(&h), vec!["a", "b", "c"]);
+        let (now_pinned, new_idx) = toggle_pin_on(&mut h, 1);
         assert!(!now_pinned);
-        assert_eq!(new_idx, 0);
-        assert!(!h[0].pinned);
-        // Out of range: safe no-op, returns (false, idx).
+        assert_eq!(new_idx, 1);
+        assert!(!h[1].pinned);
         let (ok, idx) = toggle_pin_on(&mut h, 99);
         assert!(!ok);
         assert_eq!(idx, 99);
-        assert_eq!(h.len(), 3);
     }
     #[test]
     fn toggle_pin_on_returns_new_index_for_follow_selection() {
@@ -6380,5 +6533,81 @@ mod tests {
         let (name, key) = crate::clipboard::monitor::record_source(&empty);
         assert_eq!(name, "Gone");
         assert!(key.is_empty());
+    }
+    #[test]
+    fn escape_layers_detail_then_search_then_favorites_then_hide() {
+        use crate::clipboard::detail::{escape_level, EscapeLevel};
+        assert_eq!(escape_level(true, true, true), EscapeLevel::Detail);
+        assert_eq!(escape_level(false, true, true), EscapeLevel::Search);
+        assert_eq!(escape_level(false, false, true), EscapeLevel::Favorites);
+        assert_eq!(escape_level(false, false, false), EscapeLevel::Hide);
+    }
+
+    #[test]
+    fn favorites_page_filters_the_same_timeline_and_keeps_order() {
+        use super::model::visible_indices;
+        let mut h = vec![entry_at("new", Some(300)), entry_at("old", Some(100))];
+        h[1].pinned = true;
+        h[0].pinned = true;
+        assert_eq!(visible_indices(&h, "", true), vec![0, 1]);
+        h[0].pinned = false;
+        assert_eq!(visible_indices(&h, "", true), vec![1]);
+        assert_eq!(visible_indices(&h, "", false), vec![0, 1]);
+        // Search composes with the page filter.
+        h[1].text = "needle".into();
+        assert_eq!(visible_indices(&h, "needle", true), vec![1]);
+    }
+
+    #[test]
+    fn trim_evicts_unfavorited_first_and_honors_the_hard_cap() {
+        use super::model::trim_to_max;
+        let mut h = vec![
+            entry("new-free"),
+            entry("new-fav"),
+            entry("mid-free"),
+            entry("mid-fav"),
+            entry("old-free"),
+        ];
+        h[1].pinned = true;
+        h[3].pinned = true;
+        assert_eq!(trim_to_max(&mut h, 3), 2);
+        assert_eq!(texts(&h), vec!["new-free", "new-fav", "mid-fav"]);
+
+        let mut all_favorites = vec![entry("a"), entry("b"), entry("c")];
+        for e in &mut all_favorites {
+            e.pinned = true;
+        }
+        assert_eq!(trim_to_max(&mut all_favorites, 1), 2);
+        assert_eq!(texts(&all_favorites), vec!["a"]);
+    }
+
+    #[test]
+    fn loading_a_pinned_history_restores_the_timeline() {
+        use super::model::sort_timeline;
+        let mut h = vec![
+            entry_at("pinned-oldest", Some(10)),
+            entry_at("pinned-newest", Some(30)),
+            entry_at("free-newer", Some(20)),
+            entry_at("legacy", None),
+        ];
+        sort_timeline(&mut h);
+        assert_eq!(
+            texts(&h),
+            vec!["pinned-newest", "free-newer", "pinned-oldest", "legacy"]
+        );
+        // Equal timestamps keep their existing relative order.
+        let mut ties = vec![entry_at("first", Some(5)), entry_at("second", Some(5))];
+        sort_timeline(&mut ties);
+        assert_eq!(texts(&ties), vec!["first", "second"]);
+    }
+
+    #[test]
+    fn the_picker_is_470_wide_with_no_top_bar() {
+        assert_eq!(PICKER_W, 470.0);
+        assert_eq!(super::model::header_strip_h(), TOP_PAD_Y);
+        assert_eq!(TOP_PAD_Y, 10.0);
+        assert_eq!(super::FOOTER_H, 38.0);
+        assert_eq!(super::PICKER_MIN_HEIGHT, 280.0);
+        assert_eq!(super::PICKER_MAX_HEIGHT, 580.0);
     }
 }

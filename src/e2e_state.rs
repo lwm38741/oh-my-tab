@@ -1044,9 +1044,8 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
         "  \"clipboard_picker\": {},\n",
         match crate::clipboard::picker_frame_top_left() {
             Some((x, y, w, h)) => format!(
-                "{{\"visible\": {}, \"pinned\": {}, \"x\": {:.1}, \"y\": {:.1}, \"w\": {:.1}, \"h\": {:.1}, \"grip\": {}, \"settings\": {}, \"settings_row\": {}, \"footer_hints\": {}, \"filter_row\": {}, \"filter_popover_open\": {}}}",
+                "{{\"visible\": {}, \"x\": {:.1}, \"y\": {:.1}, \"w\": {:.1}, \"h\": {:.1}, \"grip\": {}, \"settings\": {}, \"settings_row\": {}, \"footer_hints\": {}, \"filter_row\": {}, \"filter_popover_open\": {}}}",
                 crate::clipboard::picker_is_visible(),
-                crate::clipboard::is_pinned(),
                 x,
                 y,
                 w,
@@ -1438,20 +1437,6 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
         "  \"settings_mouse_page_materialized\": {},\n",
         crate::settings::e2e_mouse_page_materialized()
     ));
-    // Key bindings: how many bindings the engine's published table holds (live = enabled row under
-    // the master switch) and how many entries the config lists. A scenario asserts the two differ
-    // exactly where a switch says so, and that both follow an edit.
-    json.push_str(&format!(
-        "  \"key_bindings_live\": {},\n",
-        crate::key_bindings::live_binding_count()
-    ));
-    json.push_str(&format!(
-        "  \"key_bindings_enabled\": {},\n",
-        crate::config::CONFIG
-            .read()
-            .map(|cfg| cfg.key_bindings.enabled)
-            .unwrap_or(false)
-    ));
     // In-overlay action keys: whether the panel currently claims any chord, and which switch is on.
     // A scenario asserts the claim follows the switch AND the panel's visibility -- neither alone
     // decides it, and a self-report cannot be inferred from the key handler's return value.
@@ -1467,23 +1452,6 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
         panel.minimize,
         panel.hide,
         panel.quit,
-    ));
-    json.push_str(&format!(
-        "  \"key_bindings_entries\": {},\n",
-        crate::config::CONFIG
-            .read()
-            .map(|cfg| cfg.key_bindings.items.as_ref().map(Vec::len).unwrap_or(0))
-            .unwrap_or(0)
-    ));
-    // Always `null` now, and kept because the A2 scenario's schema requires the field to be present
-    // and typed: the footer's − it once named is gone, replaced by a per-row Delete button that
-    // carries its own item index, so the page has no selection left to publish.
-    json.push_str(&format!(
-        "  \"key_bindings_selected\": {},\n",
-        match crate::settings::bindings::selected_binding_index() {
-            Some(index) => index.to_string(),
-            None => "null".to_string(),
-        }
     ));
     // The app's own wall time for the last settings open, in milliseconds: the click path's latency, as one
     // number a scenario can bound (`settings_open_ms`).
@@ -1625,35 +1593,6 @@ fn write(event: &str, committed: Option<(i32, u32, String, usize)>) {
         ));
     }
     json.push_str("\n  ],\n");
-    let keystroke = crate::keystroke_display::e2e_snapshot();
-    json.push_str(&format!(
-        "  \"keystroke_display\": {{\"visible\": {}, \"badges\": [",
-        keystroke.visible
-    ));
-    for (index, badge) in keystroke.badges.iter().enumerate() {
-        if index > 0 {
-            json.push(',');
-        }
-        json.push_str(&format!(
-            "{{\"text\": {}, \"kind\": {}, \"repeats\": {}}}",
-            json_string(&badge.text),
-            json_string(badge.kind),
-            badge.repeats
-        ));
-    }
-    json.push_str(&format!(
-        "], \"secure_paused\": {}, \"tap_level\": {}, \"geometry\": {}}}\n}}\n",
-        keystroke.secure_paused,
-        json_string(&keystroke.tap_level),
-        match crate::keystroke_display::e2e_geometry() {
-            Some(g) => format!(
-                "{{\"x\": {:.1}, \"y\": {:.1}, \"w\": {:.1}, \"h\": {:.1}, \"settings\": {{\"x\": {:.1}, \"y\": {:.1}, \"w\": {:.1}, \"h\": {:.1}}}}}",
-                g.panel_x, g.panel_y, g.panel_w, g.panel_h, g.gear_x, g.gear_y, g.gear_w, g.gear_h
-            ),
-            None => "null".to_string(),
-        }
-    ));
-
     write_atomically(path, &json);
 }
 

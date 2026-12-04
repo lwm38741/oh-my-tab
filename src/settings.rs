@@ -76,7 +76,7 @@ const TEXT_SIZE_DEFAULT: i64 = 15;
 const CLIPBOARD_AUTO_EXPIRE_MIN: i64 = 0;
 const CLIPBOARD_AUTO_EXPIRE_MAX: i64 = 7;
 const CLIPBOARD_AUTO_EXPIRE_DEFAULT: i64 = 3;
-pub(super) const SETTINGS_PAGE_COUNT: usize = 8;
+pub(super) const SETTINGS_PAGE_COUNT: usize = 5;
 /// A page's identity, independent of its position. `SETTINGS_PAGES` holds the sidebar order and
 /// pairs each identity with its name; every control array is keyed by this identity, so a reorder
 /// cannot leave a hand-written index order pointing at the wrong control.
@@ -86,9 +86,6 @@ pub(crate) enum SettingsPageId {
     Switcher,
     Mouse,
     Clipboard,
-    KeyBindings,
-    KeystrokeDisplay,
-    FinderMenu,
     About,
 }
 
@@ -101,9 +98,6 @@ impl SettingsPageId {
             SettingsPageId::Switcher => "settings.sidebar_switcher",
             SettingsPageId::Mouse => "settings.sidebar_mouse",
             SettingsPageId::Clipboard => "settings.sidebar_clipboard",
-            SettingsPageId::KeyBindings => "settings.sidebar_key_bindings",
-            SettingsPageId::KeystrokeDisplay => "settings.sidebar_keystroke_display",
-            SettingsPageId::FinderMenu => "settings.sidebar_finder_menu",
             SettingsPageId::About => "settings.sidebar_about",
         }
     }
@@ -141,18 +135,6 @@ pub(crate) const SETTINGS_PAGES: [SettingsPageSpec; SETTINGS_PAGE_COUNT] = [
         name: "clipboard",
     },
     SettingsPageSpec {
-        id: SettingsPageId::KeyBindings,
-        name: "key-bindings",
-    },
-    SettingsPageSpec {
-        id: SettingsPageId::KeystrokeDisplay,
-        name: "keystroke-display",
-    },
-    SettingsPageSpec {
-        id: SettingsPageId::FinderMenu,
-        name: "finder-menu",
-    },
-    SettingsPageSpec {
         id: SettingsPageId::About,
         name: "about",
     },
@@ -178,12 +160,6 @@ const fn same_page(a: SettingsPageId, b: SettingsPageId) -> bool {
             | (SettingsPageId::Switcher, SettingsPageId::Switcher)
             | (SettingsPageId::Mouse, SettingsPageId::Mouse)
             | (SettingsPageId::Clipboard, SettingsPageId::Clipboard)
-            | (SettingsPageId::KeyBindings, SettingsPageId::KeyBindings)
-            | (
-                SettingsPageId::KeystrokeDisplay,
-                SettingsPageId::KeystrokeDisplay
-            )
-            | (SettingsPageId::FinderMenu, SettingsPageId::FinderMenu)
             | (SettingsPageId::About, SettingsPageId::About)
     )
 }
@@ -235,8 +211,6 @@ pub(crate) fn parse_settings_page_spec(spec: &str) -> Option<usize> {
     let spec = spec.trim().to_ascii_lowercase();
     match spec.as_str() {
         "" | "1" | "true" | "yes" => return Some(SETTINGS_ABOUT_PAGE_INDEX),
-        // Alias kept from the switch's first form, before the table named the pages.
-        "bindings" => return Some(SETTINGS_KEY_BINDINGS_PAGE_INDEX),
         _ => {}
     }
     // A name resolves to the position it occupies: the table position is the sidebar index.
@@ -251,8 +225,6 @@ pub(crate) fn parse_settings_page_spec(spec: &str) -> Option<usize> {
 // Each constant is DERIVED from `SETTINGS_PAGES` through its identity, so a table reorder moves the
 // page and every caller that navigates by name together. The literals this replaces were a second
 // copy of the sidebar order that the first review showed could drift from the table unnoticed.
-pub(super) const SETTINGS_KEYSTROKE_DISPLAY_PAGE_INDEX: usize =
-    page_index_const(SettingsPageId::KeystrokeDisplay);
 /// The App Switcher page. The switcher overlay's own footer control opens HERE; the index stays
 /// private to this module so the overlay asks for "the switcher settings", not a sidebar position.
 pub(super) const SETTINGS_GENERAL_PAGE_INDEX: usize = page_index_const(SettingsPageId::General);
@@ -263,28 +235,7 @@ pub(crate) const SETTINGS_CLIPBOARD_PAGE_INDEX: usize = page_index_const(Setting
 /// The Mouse page. Its controls are the only ones that cost real time to fill (they resolve the selected
 /// device and its mappings), so they are filled on demand rather than on every settings open.
 pub(super) const SETTINGS_MOUSE_PAGE_INDEX: usize = page_index_const(SettingsPageId::Mouse);
-/// The merged Key Bindings page (window control + quick actions in one list).
-pub(super) const SETTINGS_KEY_BINDINGS_PAGE_INDEX: usize =
-    page_index_const(SettingsPageId::KeyBindings);
 pub(super) const SETTINGS_ABOUT_PAGE_INDEX: usize = page_index_const(SettingsPageId::About);
-
-/// The Finder Menu page's read-only status line for the extension's System Settings state.
-pub(super) fn finder_menu_status_text(enabled: bool) -> String {
-    t(if enabled {
-        "settings.finder_menu.status_enabled"
-    } else {
-        "settings.finder_menu.status_disabled"
-    })
-}
-
-/// The same line, told apart from a plain "disabled" when the automatic restore after an update
-/// failed: that is the one case where the user has to act because of something the app did.
-pub(super) fn finder_menu_status_text_now(enabled: bool) -> String {
-    if !enabled && crate::finder_menu::recovery::restore_failed() {
-        return t("settings.finder_menu.status_restore_failed");
-    }
-    finder_menu_status_text(enabled)
-}
 
 /// Recording stage.
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -367,16 +318,10 @@ enum RecMode {
     PanelTrigger,
     PanelCombo,
     ClipboardShortcut,
-    /// Recording a chord for a new key binding on the Key Bindings page.
-    KeyBinding,
 }
 
 /// The current recording mode (main-thread; handle_recording_finished finishes per mode).
 static REC_MODE: Mutex<RecMode> = Mutex::new(RecMode::Idle);
-
-/// The action a `RecMode::KeyBinding` recording is binding a chord to, held from the moment the
-/// add button is pressed until the recording finishes or is cancelled.
-static REC_PENDING_ACTION: Mutex<Option<crate::key_bindings::Action>> = Mutex::new(None);
 
 /// The button number being edited (while the panel is open; None for a new mapping until
 /// the side button is recorded).
@@ -451,13 +396,6 @@ pub(super) struct SettingsUi {
     panel_minimize_enabled: *mut AnyObject,
     panel_hide_enabled: *mut AnyObject,
     panel_quit_enabled: *mut AnyObject,
-    keystroke_display_enabled: *mut AnyObject,
-    keystroke_display_mode: *mut AnyObject,
-    keystroke_display_tap_level: *mut AnyObject,
-    keystroke_display_position: *mut AnyObject,
-    keystroke_display_initial_position: *mut AnyObject,
-    keystroke_display_max_extent: *mut AnyObject, // NSSlider: stream cap, percent
-    keystroke_display_max_extent_value: *mut AnyObject, // the slider's read-only readout
     log_level: *mut AnyObject, // NSPopUpButton: trace / debug / info / warn / error
     launch_at_login: *mut AnyObject, // launch at login
     hide_menu_bar_icon: *mut AnyObject, // hide the menu-bar status item
@@ -496,7 +434,6 @@ pub(super) struct SettingsUi {
     clipboard_shortcut: *mut AnyObject, // action button that records the global history chord
     clipboard_shortcut_error: *mut AnyObject, // inline validation error under the capture button
     clipboard_shortcut_row_height: f64,
-    clipboard_pin_follow_row_height: f64,
     clipboard_row_gap: f64,
     clipboard_clear_on_quit: *mut AnyObject, // clear clipboard history when the app quits
     clipboard_separate_clear_all: *mut AnyObject, // show the opt-in "clear all" header button
@@ -517,7 +454,6 @@ pub(super) struct SettingsUi {
     clipboard_image_rows: *mut AnyObject,                          // image row height (1..3 rows)
     clipboard_image_rows_value_label: *mut AnyObject,              // image-rows value
     clipboard_show_source_app: *mut AnyObject,                     // show the source app
-    clipboard_pin_follow: *mut AnyObject,                          // selection after pin
     // (follow the pinned entry / keep current position)
     clipboard_picker_placement: *mut AnyObject, // clipboard on the cursor screen
     // (follow the cursor / screen center)
@@ -531,24 +467,6 @@ pub(super) struct SettingsUi {
     clipboard_excluded_add: *mut AnyObject,
     clipboard_excluded_candidates: Vec<(String, String)>,
     clipboard_excluded_restore: *mut AnyObject,
-    // Key-bindings page. The rows themselves are dynamic (added, deleted, toggled), so only the
-    // fixed furniture lives here: the master switch, the flipped container the rows are rendered
-    // into, and its empty-state hint. Adding happens in the footer's panel, not in page controls.
-    key_bindings_enabled: *mut AnyObject,
-    key_bindings_doc: *mut AnyObject,
-    key_bindings_empty: *mut AnyObject,
-    /// The footer band: one container view holding the full-width "Add binding" button, so a rebuild
-    /// removes and redraws the whole band instead of accumulating views.
-    key_bindings_footer: *mut AnyObject,
-    /// The footer's single "Add binding" button, so the master switch can freeze it.
-    key_bindings_footer_button: *mut AnyObject,
-    /// The canvas row whose height the binding list owns (it grows and shrinks as rows come and go).
-    key_bindings_row: usize,
-    key_binding_rows: Vec<bindings::BindingRow>,
-    /// The `(action, trigger)` pairs the rendered rows were built from: a config change with the
-    /// same shape only needs its switch states synced, not a rebuild that would destroy the very
-    /// control whose action is running.
-    key_binding_items_rendered: Vec<(String, String)>,
     add_mapping_button: *mut AnyObject, // add-mapping button
     mapping_enabled: *mut AnyObject,    // mappings master switch (per-device)
     mapping_empty: *mut AnyObject,      // empty-state hint (in-card)
@@ -578,12 +496,6 @@ pub(super) struct SettingsUi {
     keychain_access_button: *mut AnyObject,
     // Finder Menu page. The status line is read-only; the two switch lists mirror the config's
     // vec-backed fields (file types and terminal apps) in their identity-table order.
-    finder_menu_status: *mut AnyObject,
-    finder_menu_enabled: *mut AnyObject,
-    finder_menu_layout: *mut AnyObject,
-    finder_menu_new_file_switches: Vec<*mut AnyObject>,
-    finder_menu_terminal_switches: Vec<*mut AnyObject>,
-    finder_menu_copy_path: *mut AnyObject,
 }
 
 impl SettingsUi {
@@ -746,6 +658,19 @@ pub(crate) fn refresh_clipboard_pause_switch_from_config() {
     dispatch::refresh_clipboard_pause_switch_from_config();
 }
 
+/// Re-read the numeric entry limit after a change that did not come from the field itself (a config
+/// reload, an import, or a defaults restore).
+pub(crate) fn refresh_clipboard_max_entries_from_config() {
+    dispatch::refresh_clipboard_max_entries_from_config();
+}
+
+/// The text the entry-limit field must show: the uncommitted draft when the user typed one,
+/// otherwise the committed value. A page build and a content rebuild both read this, so neither can
+/// replace what the user typed with the older committed number.
+pub(super) fn max_entries_field_text() -> String {
+    dispatch::max_entries_field_text()
+}
+
 /// Rebuild the settings content on the next run-loop turn.
 ///
 /// The excluded-applications card is laid out from the current list, so adding or removing an entry
@@ -899,15 +824,8 @@ static SELECTED_DEVICE: Mutex<Option<Option<crate::mouse::device::DeviceKey>>> =
 #[allow(dead_code)]
 static AUTO_SWITCH_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Run the Finder Menu page smoke (`--smoke-finder-menu`).
-pub(crate) fn finder_menu_page_smoke_runner() -> bool {
-    finder_menu_smoke::run()
-}
-
-pub(crate) mod bindings;
 pub(crate) mod components;
 mod dispatch;
-mod finder_menu_smoke;
 pub(crate) mod mapping;
 mod page_builder;
 pub(crate) mod page_canvas;
@@ -947,26 +865,24 @@ use window::*;
 // Entry points exposed to the rest of the crate (implemented in child modules; main.rs
 // consumes them through use settings::*).
 pub(crate) use dispatch::{
-    end_max_extent_preview, handle_clipboard_enabled_toggle, handle_clipboard_excluded_add,
+    handle_clipboard_enabled_toggle, handle_clipboard_excluded_add,
     handle_clipboard_excluded_remove, handle_clipboard_excluded_restore, handle_device_changed,
     handle_enable_mouse_toggle, handle_export_logs, handle_export_settings,
     handle_export_settings_ready, handle_import_settings, handle_import_settings_ready,
-    handle_key_bindings_toggle, handle_pause_recording_toggle, handle_rebuild_settings_content,
+    handle_pause_recording_toggle, handle_rebuild_settings_content,
     handle_settings_search_began_editing, handle_settings_search_changed,
     handle_settings_search_clear, handle_settings_search_ended_editing,
-    handle_windows_enabled_toggle, left_mouse_button_is_down, on_control_changed,
-    on_control_text_did_change, on_control_text_did_end_editing, on_sidebar_select,
-    refresh_clipboard_unavailable_notice, refresh_device_popup_if_open,
-    refresh_service_controls_from_config,
+    handle_windows_enabled_toggle, on_control_changed, on_control_text_did_change,
+    on_control_text_did_end_editing, on_sidebar_select, refresh_clipboard_unavailable_notice,
+    refresh_device_popup_if_open, refresh_service_controls_from_config,
     refresh_switcher_keystroke_and_mouse_controls_from_config,
 };
 pub(crate) use window::{
     close_settings_from_switcher, e2e_presented_page, invalidate_settings_window,
-    refresh_finder_menu_status_if_visible, refresh_permission_ui_if_visible,
-    refresh_system_appearance, reopen_for_app_activation, settings_collapsible_row_smoke_runner,
-    settings_layout_smoke_runner, settings_mouse_profile_callback_smoke_runner,
-    settings_state_sync_smoke_runner, settings_vertical_zoom_smoke_runner,
-    settings_window_is_visible,
+    refresh_permission_ui_if_visible, refresh_system_appearance, reopen_for_app_activation,
+    settings_collapsible_row_smoke_runner, settings_layout_smoke_runner,
+    settings_mouse_profile_callback_smoke_runner, settings_state_sync_smoke_runner,
+    settings_vertical_zoom_smoke_runner, settings_window_is_visible,
 };
 
 fn parse_f64(s: &str) -> Result<f64, ()> {
@@ -1284,11 +1200,6 @@ pub(crate) fn show_switcher_page() {
     show_settings_page(SETTINGS_SWITCHER_PAGE_INDEX);
 }
 
-/// Open the settings window on the Keystroke Display page -- the floating key panel's settings entry.
-pub(crate) fn show_keystroke_display_page() {
-    show_settings_page(SETTINGS_KEYSTROKE_DISPLAY_PAGE_INDEX);
-}
-
 pub(crate) fn open_about_updates() {
     // Same presenting call as every other entry: the page is selected before the window appears.
     show_settings_page(SETTINGS_ABOUT_PAGE_INDEX);
@@ -1463,19 +1374,6 @@ pub(crate) extern "C" fn handle_open_github(_self: *mut c_void, _cmd: Sel, _send
     });
 }
 
-/// Open the System Settings pane where the Finder extension is enabled (the Finder Menu page's
-/// status row). Finder Sync is a system-managed extension, so the app can open the pane but cannot
-/// turn it on itself.
-pub(crate) extern "C" fn handle_open_finder_extension_management(
-    _self: *mut c_void,
-    _cmd: Sel,
-    _sender: *mut c_void,
-) {
-    crate::callback_guard::void("handle_open_finder_extension_management", || {
-        crate::finder_menu::open_extension_management();
-    });
-}
-
 /// Log field-level changes submitted from Settings without recording clipboard contents.
 fn log_config_changes(old: &Config, new: &Config) {
     macro_rules! changed {
@@ -1621,26 +1519,6 @@ fn log_config_changes(old: &Config, new: &Config) {
         old.keyboard.modifier,
         new.keyboard.modifier
     );
-    changed!(
-        "keystroke_display.enabled",
-        old.keystroke_display.enabled,
-        new.keystroke_display.enabled
-    );
-    changed!(
-        "keystroke_display.mode",
-        old.keystroke_display.mode,
-        new.keystroke_display.mode
-    );
-    changed!(
-        "keystroke_display.tap_level",
-        old.keystroke_display.tap_level,
-        new.keystroke_display.tap_level
-    );
-    changed!(
-        "keystroke_display.display_position",
-        old.keystroke_display.display_position,
-        new.keystroke_display.display_position
-    );
     changed!("i18n.locale", old.i18n.locale, new.i18n.locale);
     changed!("windows.enabled", old.windows.enabled, new.windows.enabled);
     changed!(
@@ -1779,85 +1657,8 @@ fn log_config_changes(old: &Config, new: &Config) {
         old.clipboard.picker_placement,
         new.clipboard.picker_placement
     );
-    changed!(
-        "clipboard.pin_follow_selection",
-        old.clipboard.pin_follow_selection,
-        new.clipboard.pin_follow_selection
-    );
-
-    changed!(
-        "finder_menu.enabled",
-        old.finder_menu.enabled,
-        new.finder_menu.enabled
-    );
-    changed!(
-        "finder_menu.layout",
-        old.finder_menu.layout,
-        new.finder_menu.layout
-    );
-    changed!(
-        "finder_menu.copy_path",
-        old.finder_menu.copy_path,
-        new.finder_menu.copy_path
-    );
-    changed!(
-        "finder_menu.new_file_types",
-        old.finder_menu.new_file_types,
-        new.finder_menu.new_file_types
-    );
-    changed!(
-        "finder_menu.terminals",
-        old.finder_menu.terminals,
-        new.finder_menu.terminals
-    );
 
     changed!("mouse.enabled", old.mouse.enabled, new.mouse.enabled);
-    changed!(
-        "window_control.enabled",
-        old.window_control.enabled,
-        new.window_control.enabled
-    );
-    changed!(
-        "window_control.up",
-        old.window_control.up,
-        new.window_control.up
-    );
-    changed!(
-        "window_control.down",
-        old.window_control.down,
-        new.window_control.down
-    );
-    changed!(
-        "window_control.left",
-        old.window_control.left,
-        new.window_control.left
-    );
-    changed!(
-        "window_control.right",
-        old.window_control.right,
-        new.window_control.right
-    );
-    changed!(
-        "window_control.display_up",
-        old.window_control.display_up,
-        new.window_control.display_up
-    );
-    changed!(
-        "window_control.display_down",
-        old.window_control.display_down,
-        new.window_control.display_down
-    );
-    changed!(
-        "window_control.display_left",
-        old.window_control.display_left,
-        new.window_control.display_left
-    );
-    changed!(
-        "window_control.display_right",
-        old.window_control.display_right,
-        new.window_control.display_right
-    );
-
     // Mouse profiles contain nested mappings, so compare and log complete Debug snapshots.
     let old_profiles = format!("{:?}", old.mouse.profiles);
     let new_profiles = format!("{:?}", new.mouse.profiles);
@@ -2037,46 +1838,6 @@ fn load_settings_from(cfg: &Config, requested_page: Option<usize>) {
             let mod_idx =
                 crate::config::switcher_modifier_index_of(&cfg.keyboard.modifier) as isize;
             let _: () = msg_send![ui.modifier, selectItemAtIndex: mod_idx];
-            let _: () = msg_send![
-                ui.keystroke_display_enabled,
-                setState: if cfg.keystroke_display.enabled { 1isize } else { 0isize }
-            ];
-            let mode_idx: isize = match cfg.keystroke_display.mode.as_str() {
-                "shortcuts" => 1,
-                "commands" => 2,
-                _ => 0,
-            };
-            let _: () = msg_send![ui.keystroke_display_mode, selectItemAtIndex: mode_idx];
-            let tap_idx: isize = if cfg.keystroke_display.tap_level == "hid" {
-                1
-            } else {
-                0
-            };
-            let _: () = msg_send![ui.keystroke_display_tap_level, selectItemAtIndex: tap_idx];
-            let display_position_idx = KEYSTROKE_DISPLAY_POSITION_VALUES
-                .iter()
-                .position(|mode| *mode == cfg.keystroke_display.display_position)
-                .unwrap_or(1) as isize;
-            let _: () = msg_send![
-                ui.keystroke_display_position,
-                selectItemAtIndex: display_position_idx
-            ];
-            let initial_position_idx = KEYSTROKE_DISPLAY_INITIAL_POSITION_VALUES
-                .iter()
-                .position(|edge| *edge == cfg.keystroke_display.initial_position)
-                .unwrap_or(1) as isize;
-            let _: () = msg_send![
-                ui.keystroke_display_initial_position,
-                selectItemAtIndex: initial_position_idx
-            ];
-            let max_extent = crate::config::keystroke_display_max_extent_percent_snap(
-                cfg.keystroke_display.max_extent_percent,
-            );
-            let _: () = msg_send![
-                ui.keystroke_display_max_extent,
-                setIntegerValue: max_extent as isize
-            ];
-            page_builder::set_max_extent_readout(ui.keystroke_display_max_extent_value, max_extent);
             // locale: select the item matching CONFIG.i18n.locale; fall back to index 0 (auto).
             let loc_idx: isize = LOCALE_VALUES
                 .iter()
@@ -2182,7 +1943,8 @@ fn load_settings_from(cfg: &Config, requested_page: Option<usize>) {
                 MOUSE_PAGE_MATERIALIZED.load(Ordering::SeqCst),
                 MOUSE_PAGE_DIRTY.load(Ordering::SeqCst),
             ) {
-                materialize_mouse_page(ui, cfg);
+                let snapshot = crate::mouse::device::snapshot();
+                materialize_mouse_page(ui, cfg, &snapshot);
             }
             // Not part of the mouse fill: this one helper also recomputes the display-mode pair (General)
             // and the clipboard-delete rows (Clipboard), so every open needs it whatever page it is for.
@@ -2200,12 +1962,6 @@ fn load_settings_from(cfg: &Config, requested_page: Option<usize>) {
             let _: () = msg_send![
                 ui.clipboard_enabled,
                 setState: if cfg.clipboard.enabled { 1isize } else { 0isize }
-            ];
-            // Key-bindings page: the master switch is static, the rows are rendered from the config
-            // by the bindings module (which also owns their enable state).
-            let _: () = msg_send![
-                ui.key_bindings_enabled,
-                setState: if cfg.key_bindings.enabled { 1isize } else { 0isize }
             ];
             let _: () = msg_send![
                 ui.clipboard_clear_on_quit,
@@ -2246,10 +2002,7 @@ fn load_settings_from(cfg: &Config, requested_page: Option<usize>) {
                 ui.clipboard_paused,
                 setState: if cfg.clipboard.paused { 1isize } else { 0isize }
             ];
-            set_field(
-                ui.clipboard_max_entries,
-                cfg.clipboard.max_entries.to_string(),
-            );
+            set_field(ui.clipboard_max_entries, max_entries_field_text());
             let auto_expire_days = (cfg.clipboard.auto_expire_days as i64)
                 .clamp(CLIPBOARD_AUTO_EXPIRE_MIN, CLIPBOARD_AUTO_EXPIRE_MAX);
             let _: () = msg_send![
@@ -2263,24 +2016,12 @@ fn load_settings_from(cfg: &Config, requested_page: Option<usize>) {
                 setIntegerValue: image_rows as isize
             ];
             set_field(ui.clipboard_image_rows_value_label, image_rows);
-            // pin_follow_selection: popup index 0 = follow, 1 = keep.
-            let pin_idx: isize = if cfg.clipboard.pin_follow_selection {
-                0
-            } else {
-                1
-            };
-            let _: () = msg_send![ui.clipboard_pin_follow, selectItemAtIndex: pin_idx];
             // picker_placement: popup index 0 = follow the cursor, 1 = screen center. The same mapping
             // `apply_control_field` writes back, so an untouched page cannot show one placement while
             // the picker uses the other.
             let placement_idx = dispatch::picker_placement_index(&cfg.clipboard.picker_placement);
             let _: () = msg_send![ui.clipboard_picker_placement, selectItemAtIndex: placement_idx];
             update_clipboard_controls_enabled(ui);
-            // Finder Menu page: the status line is read-only state from System Settings, and every
-            // switch mirrors the config's vec-backed fields (membership, not order).
-            fill_finder_menu_controls(ui, cfg);
-            bindings::render_binding_rows(ui, cfg);
-            bindings::update_binding_controls_enabled(ui);
         });
     }
 }
@@ -2290,11 +2031,15 @@ fn load_settings_from(cfg: &Config, requested_page: Option<usize>) {
 ///
 /// Extracted from `load_settings_from` so the page can be materialized on demand (see
 /// `mouse_page_needs_fill`) and from outside the value load (the sidebar selection).
-unsafe fn materialize_mouse_page(ui: &mut SettingsUi, cfg: &Config) {
+unsafe fn materialize_mouse_page(
+    ui: &mut SettingsUi,
+    cfg: &Config,
+    snapshot: &crate::mouse::device::DeviceSnapshot,
+) {
     // Calibrate SELECTED_DEVICE first (against the current device list; falls back to the first device
     // when uninitialized/unplugged), then resolve, so the UI shows the actually effective device's config
     // (fixes the wrong-profile display on first open).
-    ensure_selected_device();
+    ensure_selected_device(snapshot);
     // Resolve the selected device's effective config from the given cfg (Config::default() during the
     // restore-defaults preview).
     let resolved = resolve_selected_from(cfg);
@@ -2302,7 +2047,7 @@ unsafe fn materialize_mouse_page(ui: &mut SettingsUi, cfg: &Config) {
     // sidebar has already shown (see materialize_mouse_page_if_visible), so it must not animate.
     widgets::set_switch_state_immediate(ui.enable_mouse, cfg.mouse.enabled);
     // Fill the mouse page's per-device controls (reverse/accel/mode/line count/preset).
-    fill_mouse_device_controls(ui, &resolved);
+    fill_mouse_device_controls(ui, &resolved, snapshot);
 
     // The mappings in-edit = the selected device's OWN profile mappings (not the merged values:
     // edits/deletes only touch this device's dedicated profile; the wildcard "All Mice" profile has no UI
@@ -2316,7 +2061,7 @@ unsafe fn materialize_mouse_page(ui: &mut SettingsUi, cfg: &Config) {
     render_mapping_rows_locked(ui);
 
     // Rebuild the device popup (refreshed on each settings open to reflect hot-plug).
-    rebuild_device_popup(ui);
+    rebuild_device_popup(ui, snapshot);
 
     // Freeze/unfreeze the controls below based on the enable_mouse state, and recompute the two conditional
     // row groups THIS page owns (the line-count and tracking-speed blocks). The combined
@@ -2331,7 +2076,14 @@ unsafe fn materialize_mouse_page(ui: &mut SettingsUi, cfg: &Config) {
 
 /// Fill the mouse page if the page on screen is the Mouse page and its data is stale. Called after a
 /// sidebar selection (never from inside `with_settings_ui`: the value load re-borrows the settings slot).
-pub(super) fn materialize_mouse_page_if_visible() {
+pub(super) fn materialize_mouse_page_if_visible(snapshot: &crate::mouse::device::DeviceSnapshot) {
+    // Entering the page is the one moment that can notice a device set the plug monitor missed (the
+    // mouse feature may never have been enabled). Deliberately outside the "does the page need
+    // refilling" gate: a clean page still needs a fresh external answer. The reply arrives
+    // asynchronously and lands through the ordinary dirty + refill path.
+    if SIDEBAR_SELECTED.load(Ordering::SeqCst) == SETTINGS_MOUSE_PAGE_INDEX {
+        crate::mouse::device::request_device_refresh();
+    }
     if !mouse_page_needs_fill(
         None,
         SIDEBAR_SELECTED.load(Ordering::SeqCst),
@@ -2344,21 +2096,23 @@ pub(super) fn materialize_mouse_page_if_visible() {
     unsafe {
         with_settings_ui(|ui_guard| {
             if let Some(ui) = ui_guard.as_mut() {
-                materialize_mouse_page(ui, &cfg);
+                materialize_mouse_page(ui, &cfg, snapshot);
             }
         });
     }
 }
 
 pub(super) fn materialize_mouse_page_for_search() {
+    crate::mouse::device::request_device_refresh();
     if MOUSE_PAGE_MATERIALIZED.load(Ordering::SeqCst) && !MOUSE_PAGE_DIRTY.load(Ordering::SeqCst) {
         return;
     }
     let cfg = CONFIG.read().unwrap().clone();
+    let snapshot = crate::mouse::device::snapshot();
     unsafe {
         with_settings_ui(|ui| {
             if let Some(ui) = ui.as_mut() {
-                materialize_mouse_page(ui, &cfg);
+                materialize_mouse_page(ui, &cfg, &snapshot);
             }
         });
     }
@@ -2369,6 +2123,7 @@ pub(super) fn materialize_mouse_page_for_search() {
 unsafe fn fill_mouse_device_controls(
     ui: &SettingsUi,
     resolved: &crate::mouse::resolve::ResolvedMouse,
+    snapshot: &crate::mouse::device::DeviceSnapshot,
 ) {
     // reverse_scroll / disable_pointer_accel: effective values, applied without the spring (the
     // fill lands on an already visible page).
@@ -2393,13 +2148,16 @@ unsafe fn fill_mouse_device_controls(
     // With "All Mice" selected there is no single device to read, so fall back to the first
     // connected one (LinearMouse does the same via firstMatchedDevice).
     let source_device = current_selected_device().or_else(|| {
-        crate::mouse::device::connected_devices()
+        crate::mouse::device::devices_with_virtual(snapshot)
             .first()
             .map(|d| (d.vendor_id, d.product_id))
     });
     let acceleration = resolved
         .acceleration
-        .or_else(|| source_device.and_then(crate::mouse::pointer::read_acceleration))
+        .or_else(|| {
+            source_device
+                .and_then(|device| crate::mouse::pointer::read_acceleration_from(snapshot, device))
+        })
         .unwrap_or(crate::mouse::pointer::FALLBACK_ACCELERATION);
     // The slider is linear (0..=10); a value outside the range (the device value may come from
     // another tool) is clamped so the readout and the handle stay consistent.
@@ -2506,14 +2264,6 @@ unsafe fn settings_window_send_event_inner(
     unsafe {
         if !event.is_null() {
             let event_type: usize = msg_send![event, type];
-            // A slider drag can also end outside the window (or on another control), so the
-            // preview is settled here, at the one place every mouse-up passes through, instead of
-            // on the slider itself -- and it settles before the event is dispatched, so the panel
-            // is back under the real stream by the time the next tick runs.
-            if event_type == NSEVENT_TYPE_LEFT_MOUSE_UP || event_type == NSEVENT_TYPE_RIGHT_MOUSE_UP
-            {
-                dispatch::end_max_extent_preview();
-            }
             if event_type == NSEVENT_TYPE_LEFT_MOUSE_DOWN {
                 let window = _self;
                 collapse_restore_confirmations_on_external_click(window, event);
@@ -2686,12 +2436,6 @@ mod tests {
             (SettingsPageId::Switcher, "settings.sidebar_switcher"),
             (SettingsPageId::Mouse, "settings.sidebar_mouse"),
             (SettingsPageId::Clipboard, "settings.sidebar_clipboard"),
-            (SettingsPageId::KeyBindings, "settings.sidebar_key_bindings"),
-            (
-                SettingsPageId::KeystrokeDisplay,
-                "settings.sidebar_keystroke_display",
-            ),
-            (SettingsPageId::FinderMenu, "settings.sidebar_finder_menu"),
             (SettingsPageId::About, "settings.sidebar_about"),
         ];
         assert_eq!(
@@ -2746,7 +2490,6 @@ mod tests {
     use super::{
         parse_settings_page_spec, settings_page_identity, settings_page_index, settings_page_name,
         SettingsPageId, SETTINGS_ABOUT_PAGE_INDEX, SETTINGS_CLIPBOARD_PAGE_INDEX,
-        SETTINGS_KEYSTROKE_DISPLAY_PAGE_INDEX, SETTINGS_KEY_BINDINGS_PAGE_INDEX,
         SETTINGS_MOUSE_PAGE_INDEX, SETTINGS_PAGES, SETTINGS_PAGE_COUNT,
         SETTINGS_SWITCHER_PAGE_INDEX,
     };
@@ -2765,14 +2508,6 @@ mod tests {
         assert_eq!(names.len(), SETTINGS_PAGE_COUNT);
         // The named constants are what the rest of the app navigates by; each must land on the page
         // its name promises, or the switch and the overlay agree on a wrong number.
-        assert_eq!(
-            settings_page_name(SETTINGS_KEY_BINDINGS_PAGE_INDEX),
-            "key-bindings"
-        );
-        assert_eq!(
-            settings_page_name(SETTINGS_KEYSTROKE_DISPLAY_PAGE_INDEX),
-            "keystroke-display"
-        );
         assert_eq!(settings_page_name(SETTINGS_MOUSE_PAGE_INDEX), "mouse");
         assert_eq!(
             settings_page_name(SETTINGS_CLIPBOARD_PAGE_INDEX),
@@ -2826,11 +2561,15 @@ mod tests {
                 Some(SETTINGS_ABOUT_PAGE_INDEX)
             );
         }
-        // The historical alias, kept from the switch's first form.
-        assert_eq!(
-            parse_settings_page_spec("bindings"),
-            Some(SETTINGS_KEY_BINDINGS_PAGE_INDEX)
-        );
+        // The removed pages no longer resolve by name or by their old alias.
+        for retired in [
+            "bindings",
+            "key-bindings",
+            "keystroke-display",
+            "finder-menu",
+        ] {
+            assert_eq!(parse_settings_page_spec(retired), None, "{retired}");
+        }
         // A raw index inside the range is a page; one past either end names nothing.
         assert_eq!(parse_settings_page_spec("0"), Some(0));
         assert_eq!(
@@ -2880,13 +2619,7 @@ mod tests {
         }
         // The pages the A2 scripts anchor on must be published by NAME, so a reorder cannot drop one
         // silently.
-        for expected in [
-            "general",
-            "mouse",
-            "key-bindings",
-            "keystroke-display",
-            "about",
-        ] {
+        for expected in ["general", "switcher", "mouse", "clipboard", "about"] {
             assert!(
                 super::e2e_root_names_by_page()
                     .iter()
@@ -2972,25 +2705,6 @@ mod tests {
             crate::smoke_verdict::run_smoke_child(
                 "settings_vertical_zoom_smoke",
                 &["--smoke-settings-vertical-zoom"],
-            );
-        });
-    }
-
-    /// The Finder Menu page's own A1 check. Separate from the all-pages layout smoke because that
-    /// runner stops on an earlier, pre-existing clipboard assertion (docs/review-backlog.md entry
-    /// 41) and would never reach any page's own assertions.
-    // SMOKE_CELL=M2 -- read by scripts/smoke-runners.sh, which refuses a runner
-    // without exactly one declaration. Builds the real Finder Menu settings page.
-    // SMOKE_DISTURBS=focus
-    #[test]
-    #[ignore]
-    fn finder_menu_page_smoke() {
-        smoke_runner!("finder_menu_page_smoke", 1, {
-            // The child is the process that ran the assertions; it records the verdict
-            // through the shared channel and this parent reports what it recorded.
-            crate::smoke_verdict::run_smoke_child(
-                "finder_menu_page_smoke",
-                &["--smoke-finder-menu"],
             );
         });
     }

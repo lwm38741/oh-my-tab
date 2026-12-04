@@ -1204,14 +1204,29 @@ fn chip_label_style() -> LabelStyle {
     }
 }
 
-/// The clipboard shortcut as one chip per logical key (shared `key_bindings` parser: one chip
-/// per modifier symbol, then the key itself — a key whose name is longer than one glyph is never
-/// split per character, §6.1).
+/// The clipboard shortcut as one chip per logical key: one chip per leading modifier symbol, then
+/// the key itself — a multi-glyph key name (`Space`, `Return`) stays one chip, never split per
+/// character.
 fn shortcut_chips(shortcut: &str) -> Vec<String> {
-    match crate::key_bindings::Trigger::parse(shortcut) {
-        Ok(trigger) => trigger.keycap_chips(),
-        Err(_) => vec![crate::mouse::shortcut::display_shortcut(shortcut)],
+    const MODIFIERS: [char; 4] = ['⌘', '⌥', '⇧', '⌃'];
+    let display = crate::mouse::shortcut::display_shortcut(shortcut);
+    let mut chips = Vec::new();
+    let mut rest = display.as_str();
+    while let Some(first) = rest.chars().next() {
+        if MODIFIERS.contains(&first) {
+            chips.push(first.to_string());
+            rest = &rest[first.len_utf8()..];
+        } else {
+            break;
+        }
     }
+    if !rest.is_empty() {
+        chips.push(rest.to_string());
+    }
+    if chips.is_empty() {
+        chips.push(display);
+    }
+    chips
 }
 
 /// The shortcut legend run: chips laid as a unit, right-aligned against the card's inner right

@@ -1047,9 +1047,158 @@ pub(super) fn visible_selection_for_text(
     let history_idx = history
         .iter()
         .position(|entry| entry.image.is_none() && entry.text == text)?;
-    filtered_indices(history, query, filter)
-        .iter()
-        .position(|&idx| idx == history_idx)
+    let mut indices = filtered_indices(history, query, filter);
+    if crate::clipboard::favorites_mode() {
+        indices.retain(|&index| history[index].pinned);
+    }
+    indices.iter().position(|&idx| idx == history_idx)
+}
+
+/// Apply the collapsed/expanded search state to the footer chrome.
+pub(super) unsafe fn apply_search_visibility() {
+    let expanded = crate::clipboard::search_expanded();
+    if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
+        let _: () = msg_send![field.0, setHidden: !expanded];
+    }
+    if let Some(button) = *SEARCH_TOGGLE_BUTTON.lock().unwrap() {
+        let _: () = msg_send![button.0, setHidden: expanded];
+    }
+    if let Some(count) = *FOOTER_COUNT.lock().unwrap() {
+        let _: () = msg_send![count.0, setHidden: expanded];
+    }
+    if !expanded {
+        if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
+            let empty = make_nsstring("");
+            let _: () = msg_send![field.0, setStringValue: empty];
+            CFRelease(empty as *const c_void);
+        }
+    }
+}
+
+/// Repaint the footer star for the current page (solid accent on the favorites page).
+pub(super) unsafe fn refresh_favorites_button() {
+    let Some(button) = *FAVORITES_BUTTON.lock().unwrap() else {
+        return;
+    };
+    let on = crate::clipboard::favorites_mode();
+    let name = make_nsstring(if on { "star.fill" } else { "star" });
+    let image: *mut AnyObject = msg_send![
+        class!(NSImage),
+        imageWithSystemSymbolName: name,
+        accessibilityDescription: std::ptr::null::<AnyObject>()
+    ];
+    CFRelease(name as *const c_void);
+    if !image.is_null() {
+        let config: *mut AnyObject = msg_send![
+            class!(NSImageSymbolConfiguration),
+            configurationWithPointSize: PICKER_GEAR_GLYPH_SIZE,
+            weight: crate::theme::FONT_WEIGHT_REGULAR
+        ];
+        let image: *mut AnyObject = msg_send![image, imageWithSymbolConfiguration: config];
+        let _: () = msg_send![image, setTemplate: true];
+        let _: () = msg_send![button.0, setImage: image];
+    }
+    let color = if on {
+        crate::ffi::hex_to_cg_color(super::picker_accent(clipboard_palette()))
+    } else {
+        crate::ffi::hex_to_cg_color(clipboard_palette().muted_text)
+    };
+    let _: () = msg_send![button.0, setContentTintColor: color];
+}
+
+/// Build the footer's expandable search field once. It sits over the footer's left area, hidden
+/// until the search icon or Cmd+F opens it; the star button keeps its place on the right.
+pub(super) unsafe fn build_picker_search_field() {
+    extern "C" fn search_cancel_shim(_self: *mut AnyObject, _cmd: Sel) {
+        callback_guard::void("search_cancel_shim", || {
+            super::notifications::search_field_cancel(_self as *mut c_void, _cmd);
+        });
+    }
+    extern "C" fn search_clear_shim(_self: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+        callback_guard::void("search_clear_shim", || {
+            super::notifications::search_clear_button(
+                _self as *mut c_void,
+                _cmd,
+                _sender as *mut c_void,
+            );
+        });
+    }
+    static CLASS: OnceLock<StaticClass> = OnceLock::new();
+    let cls = crate::ffi::StaticClass::register_once(&CLASS, c"OhMyTabClipSearchField", || {
+        crate::ffi::build_class(
+            c"OhMyTabClipSearchField",
+            class!(NSSearchField),
+            |builder| {
+                builder.add_method::<AnyObject, _>(
+                    sel!(cancelOperation:),
+                    search_cancel_shim as extern "C" fn(*mut AnyObject, Sel),
+                );
+                builder.add_method::<AnyObject, _>(
+                    sel!(clearSearch:),
+                    search_clear_shim as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+                );
+            },
+        )
+    })
+    .0 as *mut AnyObject;
+    let Some(footer) = *FOOTER_VIEW.lock().unwrap() else {
+        return;
+    };
+    let bounds: NSRect = msg_send![footer.0, bounds];
+    let w = bounds.size.width;
+    let search_h = 30.0;
+    let width = (w - 60.0).max(80.0);
+    let field: *mut AnyObject = msg_send![cls, alloc];
+    let field: *mut AnyObject = msg_send![
+        field,
+        initWithFrame: NSRect::new(
+            NSPoint::new(FOOTER_PAD_X, (FOOTER_H - search_h) / 2.0),
+            NSSize::new(width, search_h)
+        )
+    ];
+    let _: () = msg_send![field, setEditable: true];
+    let _: () = msg_send![field, setSelectable: true];
+    let _: () = msg_send![field, setBezeled: false];
+    let _: () = msg_send![field, setDrawsBackground: true];
+    let _: () = msg_send![field, setFocusRingType: 1u64];
+    let font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: SEARCH_FONT_SIZE];
+    let _: () = msg_send![field, setFont: font];
+    let placeholder = make_nsstring(&t("clipboard.search_placeholder"));
+    let _: () = msg_send![field, setPlaceholderString: placeholder];
+    CFRelease(placeholder as *const c_void);
+    let _: () = msg_send![field, setHidden: true];
+    let _: () = msg_send![field, setDelegate: observer()];
+    let _: () = msg_send![footer.0, addSubview: field];
+    *SEARCH_FIELD.lock().unwrap() = Some(ObjPtr::new(field));
+    release_obj(field);
+
+    let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+    for (name, selector) in [
+        (
+            "NSControlTextDidChangeNotification",
+            sel!(searchFieldChanged:),
+        ),
+        (
+            "NSControlTextDidBeginEditingNotification",
+            sel!(searchFocusBegan:),
+        ),
+        (
+            "NSControlTextDidEndEditingNotification",
+            sel!(searchFocusEnded:),
+        ),
+    ] {
+        let ns_name = make_nsstring(name);
+        let field = *SEARCH_FIELD.lock().unwrap();
+        let Some(field) = field else { break };
+        let _: () = msg_send![
+            center,
+            addObserver: observer(),
+            selector: selector,
+            name: ns_name,
+            object: field.0
+        ];
+        CFRelease(ns_name as *const c_void);
+    }
 }
 
 /// The hover-style gate (pure; unit-tested): when the pointer is outside the picker
@@ -1305,9 +1454,6 @@ pub(crate) unsafe fn apply_theme() {
     if let Some(button) = *PICKER_OPTIONS_ORB.lock().unwrap() {
         set_settings_button_style(button.0, false);
     }
-    // The pin's ink and glyph both come from the palette, and this is the system-appearance entry
-    // point (the "auto" theme path calls apply_theme directly, without the locale coordinator).
-    super::notifications::refresh_pin_button();
 }
 
 /// Register a dynamic class exactly once, for the classes here that still declare their methods
@@ -1438,7 +1584,6 @@ unsafe fn refresh_picker_header_chrome_if_material_changed() {
     let keep = [
         *SEARCH_FIELD_SURFACE.lock().unwrap(),
         *PICKER_OPTIONS_ORB.lock().unwrap(),
-        *PICKER_PIN_BUTTON.lock().unwrap(),
         *PICKER_PAUSE_BUTTON.lock().unwrap(),
         *SEARCH_CLEAR_BUTTON.lock().unwrap(),
         *PICKER_CLOSE_BUTTON.lock().unwrap(),
@@ -1453,7 +1598,7 @@ unsafe fn refresh_picker_header_chrome_if_material_changed() {
         let _: () = msg_send![child, removeFromSuperview];
     }
     let strip_bounds: NSRect = msg_send![strip.0, bounds];
-    let (search_frame, pause_frame, options_frame, pin_frame, _) =
+    let (search_frame, pause_frame, options_frame, _, _) =
         picker_header_frames_for(strip_bounds.size.width);
     // The build order: search capsule, the unwrapped pair, then the three orbs.
     if let Some(surface) = *SEARCH_FIELD_SURFACE.lock().unwrap() {
@@ -1470,7 +1615,6 @@ unsafe fn refresh_picker_header_chrome_if_material_changed() {
     }
     for (button, frame) in [
         (*PICKER_OPTIONS_ORB.lock().unwrap(), options_frame),
-        (*PICKER_PIN_BUTTON.lock().unwrap(), pin_frame),
         (*PICKER_PAUSE_BUTTON.lock().unwrap(), pause_frame),
     ] {
         if let Some(button) = button {
@@ -1758,379 +1902,14 @@ pub(super) unsafe fn ensure_picker_window() {
     *SCROLL_VIEW.lock().unwrap() = Some(ObjPtr::new(scroll));
     *SCROLL_INDICATOR.lock().unwrap() = Some(ObjPtr::new(indicator));
 
-    // Top search field (an NSSearchField subclass): fuzzy entry filtering. Not auto-focused
-    // (the user clicks it to start searching). The subclass only overrides cancelOperation:
-    // (Esc) -- while editing, keys go to the field editor, and commands like ↓ are intercepted
-    // via the delegate's control:textView:doCommandBySelector: (see search_field_do_command).
-    static SEARCH_CLS: OnceLock<StaticClass> = OnceLock::new();
-    let search_cls = raw_class(
-        &SEARCH_CLS,
-        c"OhMyTabClipSearchField",
-        class!(NSSearchField),
-        |cls| {
-            let types_v = CString::new("v@:@").unwrap();
-            class_addMethod(
-                cls,
-                sel!(cancelOperation:),
-                search_field_cancel as *mut c_void,
-                types_v.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(clearSearch:),
-                search_clear_button as *mut c_void,
-                types_v.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(mouseDown:),
-                search_field_mouse_down as *mut c_void,
-                types_v.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(mouseMoved:),
-                search_field_mouse_moved as *mut c_void,
-                types_v.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(mouseEntered:),
-                search_field_mouse_entered as *mut c_void,
-                types_v.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(mouseExited:),
-                search_field_mouse_exited as *mut c_void,
-                types_v.as_ptr(),
-            );
-        },
-    );
-    // Recorded so the mouseDown: override's super dispatch (notifications.rs) can name the
-    // class that defined it.
-    let _ = crate::clipboard::SEARCH_FIELD_CLASS.set(search_cls);
-    let search_cls = search_cls.0 as *mut AnyObject;
-    // The search field (the mockup's .search): 48pt tall, radius 10, a 4.5% black fill
-    // with a 1px inner ring; the placeholder is left-aligned. The corner close button shares the
-    // row, so the shared geometry gives the field the remaining width.
-    let (search_frame, pause_frame, options_frame, pin_frame, close_frame) = picker_header_frames();
-    let search_w = search_frame.size.width;
-    // The capsule gets the same real-glass chrome as the orbs: the surface is
-    // the glass view's contentView, so the field chrome (edge specular, rim)
-    // comes from the system, not painted layers.
-    let search_surface: *mut AnyObject = msg_send![class!(NSView), alloc];
-    let search_surface: *mut AnyObject = msg_send![
-        search_surface,
-        initWithFrame: NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(search_frame.size.width, search_frame.size.height)
-        )
-    ];
-    let _: () = msg_send![search_surface, setAutoresizingMask: 18u64];
-    let _: () = msg_send![search_surface, setWantsLayer: true];
-    let surface_layer: *mut AnyObject = msg_send![search_surface, layer];
-    if !surface_layer.is_null() {
-        let _: () = msg_send![surface_layer, setCornerRadius: SEARCH_R];
-        // Unmasked so the capsule's own soft shadow escapes — its background
-        // still respects cornerRadius on its own.
-        let _: () = msg_send![surface_layer, setMasksToBounds: false];
-        crate::ffi::layer_set_background(
-            surface_layer,
-            crate::ffi::hex_to_cg_color(picker_field_fill(false)),
-        );
-        let _: () = msg_send![surface_layer, setBorderWidth: 1.0f64];
-        crate::ffi::layer_set_border(
-            surface_layer,
-            crate::ffi::hex_to_cg_color(picker_field_ring(false)),
-        );
-        // No drop shadow — the capsule reads as an inset well, not a raised pill.
-    }
-    install_search_glass(header_strip, search_frame, search_surface);
-    release_obj(search_surface);
-    *SEARCH_FIELD_SURFACE.lock().unwrap() = Some(ObjPtr::new(search_surface));
-
-    let search: *mut AnyObject = msg_send![search_cls, alloc];
-    let search: *mut AnyObject = msg_send![search, initWithFrame: NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(search_frame.size.width, search_frame.size.height)
-    )];
-    let _: () = msg_send![search, setAutoresizingMask: 18u64];
-    // A custom cell: the placeholder = "magnifier SF Symbol + search hint" drawn at the
-    // field's left (see search_cell_class), with the ⌘F keycap at the far right.
-    let cell: *mut AnyObject = msg_send![search_cell_class(), alloc];
-    let empty_ns = make_nsstring("");
-    let cell: *mut AnyObject = msg_send![cell, initTextCell: empty_ns];
-    CFRelease(empty_ns as *const c_void);
-    // NSSearchField's field editor does not reliably inherit the control font; set the cell to
-    // the shared size here and apply it again to the live editor in selectWithFrame:.
-    let search_font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: SEARCH_FONT_SIZE];
-    let _: () = msg_send![cell, setFont: search_font];
-    // The placeholder (magnifier + text) is built separately; per the mockup it is a
-    // static string (the entry count moved to the footer).
-    rebuild_search_hint();
-    // Keep the native search button's layout width but clear its image; the cell hand-draws the
-    // original ⌕ in every state, preventing AppKit from substituting a different stock magnifier
-    // while typing.
-    let search_button: *mut AnyObject = msg_send![cell, searchButtonCell];
-    if !search_button.is_null() {
-        let blank_image: *mut AnyObject = msg_send![class!(NSImage), alloc];
-        let blank_image: *mut AnyObject =
-            msg_send![blank_image, initWithSize: NSSize::new(22.0, 22.0)];
-        let _: () = msg_send![search_button, setImage: blank_image];
-        release_obj(blank_image);
-    }
-    let _: () = msg_send![search, setCell: cell];
-    // NSSearchFieldCell normally sends its × cancelOperation: through the responder chain,
-    // where the field editor can consume it. Bind it directly to clearSearch: so a click always
-    // clears the matching filter too.
-    let cancel_cell: *mut AnyObject = msg_send![cell, cancelButtonCell];
-    if !cancel_cell.is_null() {
-        // Keep the native cancel image transparent for layout/event compatibility; the cell
-        // draws the visible × at the HTML size so no system symbol is mixed in.
-        let blank_image: *mut AnyObject = msg_send![class!(NSImage), alloc];
-        let blank_image: *mut AnyObject =
-            msg_send![blank_image, initWithSize: NSSize::new(SEARCH_CLEAR_W, SEARCH_CLEAR_W)];
-        let _: () = msg_send![cancel_cell, setImage: blank_image];
-        release_obj(blank_image);
-        let _: () = msg_send![cancel_cell, setTarget: search];
-        let _: () = msg_send![cancel_cell, setAction: sel!(clearSearch:)];
-    }
-    release_obj(cell);
-    // Explicitly empty the placeholder property (belt and braces; no reader finds text).
-    let empty_attr: *mut AnyObject = msg_send![class!(NSAttributedString), alloc];
-    let empty_attr: *mut AnyObject = msg_send![empty_attr, init];
-    let _: () = msg_send![search, setPlaceholderAttributedString: empty_attr];
-    release_obj(empty_attr);
-    // FIX: a custom cell created via initTextCell: is NOT editable by default
-    // (isEditable=false), which makes NSSearchField refuse first responder -- clicks and
-    // the ↑ jump could never start editing. Editable must be restored explicitly after
-    // replacing the cell (selectable too, for good measure).
-    let _: () = msg_send![search, setEditable: true];
-    let _: () = msg_send![search, setSelectable: true];
-    // The focus ring draws a square outline while editing, breaking the rounded look --
-    // disabled.
-    let _: () = msg_send![search, setFocusRingType: 1u64]; // NSFocusRingTypeNone
-                                                           // Editing text is left-aligned like the placeholder (the mockup's layout).
-    let _: () = msg_send![search, setAlignment: 0u64]; // left
-                                                       // Match the 14pt hand-drawn retained query after ↓, avoiding a font-size jump on focus change.
-    let _: () = msg_send![search, setFont: search_font];
-    // Frosted: drop the system bezel and use the shared field surface/ring; the remaining
-    // system × is bound directly to clearSearch:, not the responder chain.
-    let _: () = msg_send![search, setBezeled: false];
-    let _: () = msg_send![search, setDrawsBackground: false];
-    let _: () = msg_send![search, setWantsLayer: true];
-    let search_layer: *mut AnyObject = msg_send![search, layer];
-    style_search_field(search, false);
-    let _: () = msg_send![search_layer, setBorderWidth: 0.0f64];
-    let _: () = msg_send![search_layer, setCornerRadius: SEARCH_R];
-    // Delegate = observer() (reusing the notification singleton): intercepts ↓ (the field
-    // editor forwards moveDown:).
-    let _: () = msg_send![search, setDelegate: observer()];
-    // The search field lives in the fixed header strip (it does not scroll with the list).
-    let _: () = msg_send![search_surface, addSubview: search];
-    // Track only the search field's × with a tracking area; InVisibleRect lets AppKit update
-    // its range automatically if the field is resized.
-    let tracking: *mut AnyObject = msg_send![class!(NSTrackingArea), alloc];
-    let tracking: *mut AnyObject = msg_send![
-        tracking,
-        initWithRect: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(search_w, SEARCH_H)),
-        // NSTrackingArea requires one active state; this nonactivating panel needs ActiveAlways.
-        options: 0x283u64, // entered/exited + moved + active-always + in-visible-rect
-        owner: search,
-        userInfo: std::ptr::null::<AnyObject>()
-    ];
-    let _: () = msg_send![search, addTrackingArea: tracking];
-    release_obj(tracking);
-    // The hand-drawn × has no native click target, so overlay a transparent NSButton that gets
-    // the click before NSSearchFieldCell can consume mouseDown. The cell below still draws its
-    // glyph and hover fill consistently.
-    let clear_button: *mut AnyObject = msg_send![class!(NSButton), alloc];
-    let clear_button: *mut AnyObject = msg_send![
-        clear_button,
-        initWithFrame: NSRect::new(
-            NSPoint::new(
-                SEARCH_PAD_X + search_w - SEARCH_PAD_IN - SEARCH_CLEAR_W - SEARCH_TRAILING_INSET,
-                TOP_PAD_Y + (SEARCH_H - ACTION_H) / 2.0
-            ),
-            NSSize::new(SEARCH_CLEAR_W, ACTION_H)
-        )
-    ];
-    let _: () = msg_send![clear_button, setBordered: false];
-    let empty_title = make_nsstring("");
-    let _: () = msg_send![clear_button, setTitle: empty_title];
-    CFRelease(empty_title as *const c_void);
-    let _: () = msg_send![clear_button, setTarget: search];
-    let _: () = msg_send![clear_button, setAction: sel!(clearSearch:)];
-    let _: () = msg_send![clear_button, setHidden: true];
-    let _: () = msg_send![header_strip, addSubview: clear_button];
-    release_obj(clear_button);
-    *SEARCH_CLEAR_BUTTON.lock().unwrap() = Some(ObjPtr::new(clear_button));
-    // The header's corner close button: the switcher overlay's × (same class, palette and hover
-    // feedback) as a persistent second way out beside the outside-click / Esc dismissal.
-    let close_button =
-        crate::overlay::make_close_button(close_frame, PICKER_CLOSE_BTN_FONT, PICKER_CLOSE_BTN_R);
-    let _: () = msg_send![close_button, setTarget: observer()];
-    let _: () = msg_send![close_button, setAction: sel!(pickerClose:)];
-    let close_label = make_nsstring(&t("clipboard.close"));
-    let _: () = msg_send![close_button, setAccessibilityLabel: close_label];
-    CFRelease(close_label as *const c_void);
-    let _: () = msg_send![header_strip, addSubview: close_button];
-    release_obj(close_button);
-    *PICKER_CLOSE_BUTTON.lock().unwrap() = Some(ObjPtr::new(close_button));
-
-    // The options orb (the mock's `.orb.has-filter`): opens the filter/options popover. Its
-    // `orb-dot` sublayer is the mock's 5px accent dot, shown only while a non-All filter is
-    // active.
-    let options_button: *mut AnyObject = msg_send![hover_button_class(), alloc];
-    let options_button: *mut AnyObject = msg_send![options_button, initWithFrame: options_frame];
-    let _: () = msg_send![options_button, setBordered: false];
-    let _: () = msg_send![options_button, setWantsLayer: true];
-    let options_layer: *mut AnyObject = msg_send![options_button, layer];
-    if !options_layer.is_null() {
-        // The mock's `.orb`: a circle, not the control radius. The orb is a button filling a
-        // square frame, so its corner sublayers (the orb-dot below, and the hover sheen) would
-        // otherwise paint over the square corner instead of being clipped to the circle.
-        let _: () = msg_send![options_layer, setCornerRadius: PICKER_ORB_SIZE / 2.0];
-        let _: () = msg_send![options_layer, setMasksToBounds: true];
-    }
-    let symbol_name = make_nsstring("ellipsis");
-    let options_image: *mut AnyObject = msg_send![
-        class!(NSImage),
-        imageWithSystemSymbolName: symbol_name,
-        accessibilityDescription: std::ptr::null::<AnyObject>()
-    ];
-    CFRelease(symbol_name as *const c_void);
-    if !options_image.is_null() {
-        let options_config: *mut AnyObject = msg_send![
-            class!(NSImageSymbolConfiguration),
-            configurationWithPointSize: PICKER_GEAR_GLYPH_SIZE,
-            weight: crate::theme::FONT_WEIGHT_REGULAR
-        ];
-        let options_image: *mut AnyObject =
-            msg_send![options_image, imageWithSymbolConfiguration: options_config];
-        let _: () = msg_send![options_image, setTemplate: true];
-        let _: () = msg_send![options_button, setImage: options_image];
-    }
-    let options_title = make_nsstring("");
-    let _: () = msg_send![options_button, setTitle: options_title];
-    CFRelease(options_title as *const c_void);
-    let _: () = msg_send![options_button, setTarget: observer()];
-    let _: () = msg_send![options_button, setAction: sel!(toggleFilterPopover:)];
-    set_settings_button_style(options_button, false);
-    add_hover_tracking(options_button);
-    let options_label = make_nsstring(&t("clipboard.options_button"));
-    let _: () = msg_send![options_button, setAccessibilityLabel: options_label];
-    CFRelease(options_label as *const c_void);
-    let options_tooltip = make_nsstring(&t("clipboard.options_button"));
-    let _: () = msg_send![options_button, setToolTip: options_tooltip];
-    CFRelease(options_tooltip as *const c_void);
-    // The orb-dot (`.orb-dot`): an accent dot pinned to the orb's top-right, drawn whenever the
-    // active filter is not "All". Its frame comes from `options_orb_dot_frame`, which keeps the
-    // whole disc outside the orb's circular clip.
-    if !options_layer.is_null() {
-        let dot: *mut AnyObject = msg_send![class!(CALayer), layer];
-        let _: () = msg_send![dot, setFrame: options_orb_dot_frame()];
-        let _: () = msg_send![dot, setCornerRadius: PICKER_ORB_DOT_SIZE / 2.0];
-        crate::ffi::layer_set_background(
-            dot,
-            crate::ffi::hex_to_cg_color(super::picker_accent(clipboard_palette())),
-        );
-        let _: () = msg_send![options_layer, addSublayer: dot];
-        *OPTIONS_ORB_DOT.lock().unwrap() = Some(ObjPtr::new(dot));
-    }
-    install_orb_glass(header_strip, options_frame, options_button);
-    release_obj(options_button);
-    *PICKER_OPTIONS_ORB.lock().unwrap() = Some(ObjPtr::new(options_button));
-    sync_options_orb_dot();
-
-    // The pin button, left of the gear: the corner row's third glyph. It toggles the WHOLE-panel
-    // pin (a different thing from the per-row ☆), which is why it lives with the panel-level
-    // controls rather than among the rows. Its stateful glyph is the documented §10 exception.
-    let pin_button: *mut AnyObject = msg_send![hover_button_class(), alloc];
-    let pin_button: *mut AnyObject = msg_send![pin_button, initWithFrame: pin_frame];
-    let _: () = msg_send![pin_button, setBordered: false];
-    let _: () = msg_send![pin_button, setWantsLayer: true];
-    let pin_layer: *mut AnyObject = msg_send![pin_button, layer];
-    if !pin_layer.is_null() {
-        let _: () = msg_send![pin_layer, setCornerRadius: PICKER_ORB_SIZE / 2.0];
-        let _: () = msg_send![pin_layer, setMasksToBounds: true];
-    }
-    let pin_title = make_nsstring("");
-    let _: () = msg_send![pin_button, setTitle: pin_title];
-    CFRelease(pin_title as *const c_void);
-    let _: () = msg_send![pin_button, setTarget: observer()];
-    let _: () = msg_send![pin_button, setAction: sel!(togglePanelPin:)];
-    set_pin_button_style(pin_button, false, false);
-    add_hover_tracking(pin_button);
-    install_orb_glass(header_strip, pin_frame, pin_button);
-    release_obj(pin_button);
-    *PICKER_PIN_BUTTON.lock().unwrap() = Some(ObjPtr::new(pin_button));
-
-    // The pause-recording orb, leftmost of the group: the panel's own entry point for stopping
-    // recording without turning the feature off. Its glyph swaps (pause <-> filled play) so the
-    // state is visible at a glance, and it drives the same persisted intent as the menu item and
-    // the settings switch.
-    let pause_button: *mut AnyObject = msg_send![hover_button_class(), alloc];
-    let pause_button: *mut AnyObject = msg_send![pause_button, initWithFrame: pause_frame];
-    let _: () = msg_send![pause_button, setBordered: false];
-    let _: () = msg_send![pause_button, setWantsLayer: true];
-    let pause_layer: *mut AnyObject = msg_send![pause_button, layer];
-    if !pause_layer.is_null() {
-        let _: () = msg_send![pause_layer, setCornerRadius: PICKER_ORB_SIZE / 2.0];
-        let _: () = msg_send![pause_layer, setMasksToBounds: true];
-    }
-    let pause_title = make_nsstring("");
-    let _: () = msg_send![pause_button, setTitle: pause_title];
-    CFRelease(pause_title as *const c_void);
-    let _: () = msg_send![pause_button, setTarget: observer()];
-    let _: () = msg_send![pause_button, setAction: sel!(togglePauseRecording:)];
-    set_settings_button_style(pause_button, false);
-    add_hover_tracking(pause_button);
-    install_orb_glass(header_strip, pause_frame, pause_button);
-    release_obj(pause_button);
-    *PICKER_PAUSE_BUTTON.lock().unwrap() = Some(ObjPtr::new(pause_button));
-    refresh_pause_button();
-
-    release_obj(search);
-    *SEARCH_FIELD.lock().unwrap() = Some(ObjPtr::new(search));
-    // Text changes (including the system clear button / NSSearchField's Esc clear) filter live.
-    let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-    let text_name = make_nsstring("NSControlTextDidChangeNotification");
-    let _: () = msg_send![
-        center,
-        addObserver: observer(),
-        selector: sel!(searchFieldChanged:),
-        name: text_name,
-        object: search
-    ];
-    CFRelease(text_name as *const c_void);
-    // Focus style: preserve the frosted fill and strengthen only the inner ring; restore it
-    // on blur.
-    let begin_name = make_nsstring("NSControlTextDidBeginEditingNotification");
-    let _: () = msg_send![
-        center,
-        addObserver: observer(),
-        selector: sel!(searchFocusBegan:),
-        name: begin_name,
-        object: search
-    ];
-    CFRelease(begin_name as *const c_void);
-    let end_name = make_nsstring("NSControlTextDidEndEditingNotification");
-    let _: () = msg_send![
-        center,
-        addObserver: observer(),
-        selector: sel!(searchFocusEnded:),
-        name: end_name,
-        object: search
-    ];
-    CFRelease(end_name as *const c_void);
-
+    // The top bar is gone: the list starts at the panel's top padding. The search field lives in
+    // the footer instead (see `build_picker_search_field`).
     // Clear actions moved into the options popover (step C); their labels and
     // handlers stay live through `update_clear_action_labels`, which no-ops on no buttons.
     update_clear_action_labels();
 
     build_footer(content_parent, w);
+    build_picker_search_field();
     // The toast label (the new mockup's .toast): a dark rounded pill at the bottom center,
     // above the footer.
     let toast_label: *mut AnyObject = msg_send![class!(NSTextField), alloc];
@@ -2810,11 +2589,16 @@ pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
     // The footer's entry count follows the history (the search placeholder is now a
     // static string).
     refresh_footer_count(total);
+    refresh_favorites_button();
     // Rebuild the display list (filtered by the query AND the kind filter).
     let query = with_clipboard_ui(|ui| ui.search_query.clone());
-    let filter = *CLIP_FILTER.lock().unwrap();
-    let filtered_indices = filtered_indices(&hist, &query, filter);
-    with_clipboard_ui(|ui| ui.filtered = filtered_indices);
+    let filtered_indices = crate::clipboard::current_visible_indices(&hist, &query);
+    with_clipboard_ui(|ui| {
+        if filtered_indices.is_empty() {
+            ui.picker_selection = NO_SELECTION;
+        }
+        ui.filtered = filtered_indices;
+    });
     let filtered = with_clipboard_ui(|ui| ui.filtered.clone());
     // Each row's button height / pitch derives from its wrapped line count. The sequence has
     // to be the FILTERED one: image rows are taller than text rows, so a pitch index that
@@ -2855,7 +2639,8 @@ pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
         layout_empty_state(&empty_hint);
         let build_rows_ms = build_rows_started.elapsed().as_millis();
         let finalize_started = Instant::now();
-        let rendered_key = picker_rows_key(history_revision(), &query, filter, show_source);
+        let rendered_key =
+            picker_rows_key(history_revision(), &query, ClipFilter::All, show_source);
         let finalize_ms = finalize_started.elapsed().as_millis();
         let summary = PickerTimingSummary {
             elapsed_ms: rebuild_started.elapsed().as_millis(),
@@ -2968,7 +2753,7 @@ pub(super) unsafe fn rebuild_rows() -> Option<PickerTimingSummary> {
     }
     let build_rows_ms = build_rows_started.elapsed().as_millis();
     let finalize_started = Instant::now();
-    let rendered_key = picker_rows_key(history_revision(), &query, filter, show_source);
+    let rendered_key = picker_rows_key(history_revision(), &query, ClipFilter::All, show_source);
     let finalize_ms = finalize_started.elapsed().as_millis();
     let summary = PickerTimingSummary {
         elapsed_ms: rebuild_started.elapsed().as_millis(),
@@ -3267,7 +3052,7 @@ unsafe fn try_delete_picker_row_incremental(idx: usize) -> bool {
         let _: () =
             msg_send![container, setFrameSize: NSSize::new(picker_list_width(), document_h)];
     }
-    let rendered_key = picker_rows_key(history_revision(), &query, filter, show_source);
+    let rendered_key = picker_rows_key(history_revision(), &query, ClipFilter::All, show_source);
     with_clipboard_ui(|ui| ui.rendered_rows = Some(rendered_key));
     REBUILDING.store(false, Ordering::SeqCst);
     true
@@ -3838,9 +3623,7 @@ fn paste_at_ex(idx: usize, delete_after: bool) {
     // hiding a panel the user is holding open (design decision R3).
     let Some(h_idx) = mapped_index(idx) else {
         log_debug!("[clip] paste index {} out of range", idx);
-        if !is_pinned() {
-            hide_picker();
-        }
+        hide_picker();
         return;
     };
     let entry = {
@@ -3849,9 +3632,7 @@ fn paste_at_ex(idx: usize, delete_after: bool) {
     };
     let Some(entry) = entry else {
         log_debug!("[clip] paste index {} out of range", idx);
-        if !is_pinned() {
-            hide_picker();
-        }
+        hide_picker();
         return;
     };
     // An image whose bytes cannot be produced pastes nothing at all: say so while the picker is
@@ -3879,13 +3660,9 @@ fn paste_at_ex(idx: usize, delete_after: bool) {
         // arming function's comment).
         arm_paste_delete_suppression();
     }
-    // A pinned panel stays on screen (decision R3), so it cannot rely on ordering out to hand the
-    // key window to the target: the bounded hand-back activates the captured target and posts the
-    // Cmd+V event directly to that process.
-    let pinned = is_pinned();
-    if !pinned {
-        hide_picker();
-    }
+    // The bounded hand-back activates the captured target and posts the Cmd+V event directly to
+    // that process, so hiding the picker does not race AppKit's key-window hand-off.
+    hide_picker();
     unsafe {
         if let Some(img) = &entry.image {
             // A file-copy entry: if the source file still exists, restore file semantics
@@ -3903,7 +3680,7 @@ fn paste_at_ex(idx: usize, delete_after: bool) {
             // On a failed write-back (e.g. cache miss) skip the synthesized Cmd+V, so the
             // OLD pasteboard content is not pasted.
             if ok {
-                finish_paste(&entry, burn, pinned);
+                finish_paste(&entry, burn);
             } else {
                 // A failed write-back means nothing was written: disarm so the suppression
                 // cannot swallow the next genuine copy, and keep the entry (never lose the
@@ -3917,7 +3694,7 @@ fn paste_at_ex(idx: usize, delete_after: bool) {
             // re-captured as a fresh copy that reorders the history).
             let ok = write_pasteboard_text(&entry.text, true);
             if ok {
-                finish_paste(&entry, burn, pinned);
+                finish_paste(&entry, burn);
             } else if burn {
                 log_info!("[clip] paste-and-delete skipped: text write-back failed");
                 disarm_paste_delete_suppression();
@@ -3931,22 +3708,7 @@ fn paste_at_ex(idx: usize, delete_after: bool) {
 /// The two modes differ only in WHEN the keystroke is sent: a hidden panel sends immediately (the
 /// key window has already returned to the target), while a pinned panel arms the bounded hand-back,
 /// which targets the selected process after activation settles.
-unsafe fn finish_paste(entry: &ClipEntry, burn: bool, pinned: bool) {
-    if pinned {
-        // A missing change count means the hand-back cannot prove its own write is still the one on
-        // the pasteboard, so it must not arm at all - and the burn token must not be left behind for
-        // a send that is never going to happen.
-        match pasteboard_version().map(|v| super::paste_handback::begin(entry, v, burn)) {
-            Some(true) => {}
-            _ => {
-                show_toast(&t("clipboard.toast_paste_no_target"));
-                if burn {
-                    disarm_paste_delete_suppression();
-                }
-            }
-        }
-        return;
-    }
+unsafe fn finish_paste(entry: &ClipEntry, burn: bool) {
     let pasted = synthesize_paste();
     if burn && pasted {
         delete_burned_entry(entry);
@@ -4110,6 +3872,27 @@ pub(super) fn clamp_selection(sel: usize, len: usize) -> usize {
 /// details (with the detail open, right closes it), Enter pastes, Esc closes.
 /// Panic boundary for the C callback: a panic cannot unwind through an `extern "C"` frame (it
 /// aborts the process), so it is contained here.
+/// What one Esc press means, in strict priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EscapeLevel {
+    Detail,
+    Search,
+    Favorites,
+    Hide,
+}
+
+pub(super) fn escape_level(detail: bool, search: bool, favorites: bool) -> EscapeLevel {
+    if detail {
+        EscapeLevel::Detail
+    } else if search {
+        EscapeLevel::Search
+    } else if favorites {
+        EscapeLevel::Favorites
+    } else {
+        EscapeLevel::Hide
+    }
+}
+
 pub(super) extern "C" fn container_key_down(_self: *mut c_void, _cmd: Sel, event: *mut c_void) {
     callback_guard::void("container_key_down", || unsafe {
         container_key_down_inner(_self, _cmd, event)
@@ -4153,117 +3936,41 @@ unsafe fn container_key_down_inner(_self: *mut c_void, _cmd: Sel, event: *mut c_
                     Some(w) => w.0,
                     None => return,
                 };
+                if !crate::clipboard::search_expanded() {
+                    crate::clipboard::set_search_expanded(true);
+                    apply_search_visibility();
+                }
                 // makeFirstResponder: returns BOOL ('B').
                 let _: bool = msg_send![window, makeFirstResponder: f.0];
             }
             return;
-        }
-        // Popover key navigation (the mock's menu semantics): while open, ↑/↓ move the
-        // highlighted row over the 6 filters + housekeeping rows and Enter picks it. Tab
-        // keeps its filter-cycle meaning (the footer legend stays true).
-        if crate::clipboard::filter_popover_open() {
-            match keycode {
-                126 | 125 => {
-                    let rows = CLIP_FILTER_ROWS.len() + super::popover_tail_row_count();
-                    let cur = POPOVER_KEY_ROW.load(Ordering::SeqCst);
-                    let next = if keycode == 125 {
-                        if cur == usize::MAX || cur + 1 >= rows {
-                            0
-                        } else {
-                            cur + 1
-                        }
-                    } else if cur == usize::MAX || cur == 0 {
-                        rows - 1
-                    } else {
-                        cur - 1
-                    };
-                    POPOVER_KEY_ROW.store(next, Ordering::SeqCst);
-                    // Rebuild so the highlight moves; a no-op otherwise.
-                    if let Some(parent) = *PICKER_CONTENT_PARENT.lock().unwrap() {
-                        build_filter_popover(parent.0);
-                    }
-                    return;
-                }
-                36 | 76 => {
-                    let row = POPOVER_KEY_ROW.load(Ordering::SeqCst);
-                    if row < CLIP_FILTER_ROWS.len() {
-                        let f = CLIP_FILTER_ROWS[row];
-                        dismiss_filter_popover();
-                        apply_clip_filter(f);
-                    } else if row < CLIP_FILTER_ROWS.len() + super::popover_tail_row_count() {
-                        // Tail rows mirror the popover's own buttons.
-                        dismiss_filter_popover();
-                        let tail = row - CLIP_FILTER_ROWS.len();
-                        if tail == 1 {
-                            notifications::clear_clipboard_history(
-                                std::ptr::null_mut(),
-                                sel!(clearClipboardHistory:),
-                                std::ptr::null_mut(),
-                            );
-                        } else if tail == 2 && super::text_style::clear_all_button_visible() {
-                            notifications::clear_clipboard_all(
-                                std::ptr::null_mut(),
-                                sel!(clearClipboardAll:),
-                                std::ptr::null_mut(),
-                            );
-                        } else {
-                            notifications::open_clipboard_settings(
-                                std::ptr::null_mut(),
-                                sel!(openClipboardSettings:),
-                                std::ptr::null_mut(),
-                            );
-                        }
-                    }
-                    return;
-                }
-                _ => {
-                    dismiss_filter_popover();
-                    if keycode == 53 {
-                        return;
-                    }
-                }
-            }
         }
         // The selectable range is the current display list (post-filter; scrolling reveals
         // the rest).
         let display_len = with_clipboard_ui(|ui| ui.filtered.len());
         let sel = picker_selection();
         match keycode {
-            48 => {
-                // Tab(48): cycle filters in the fixed order. Close an open detail first so
-                // filtering cannot leave stale content that no longer belongs to the list.
-                let next = {
-                    let active = CLIP_FILTER.lock().unwrap();
-                    next_clip_filter(*active)
-                };
-                apply_clip_filter(next);
-            }
+            48 => {}
             123 => {
-                // Left: toggle the selected entry's pinned state whether or not the detail
-                // panel is open.
-                let idx = sel;
-                let Some(h_idx) = mapped_index(idx) else {
+                // Left: toggle the selected entry's favorite flag in place. On the favorites page
+                // an unfavorited row leaves the visible list immediately.
+                let Some(h_idx) = mapped_index(sel) else {
                     return;
                 };
-                let mut hist = CLIP_HISTORY.lock().unwrap();
-                let (now_pinned, new_h_idx) = toggle_pin_on(&mut hist, h_idx);
-                drop(hist);
+                let (now_favorite, _) = {
+                    let mut hist = CLIP_HISTORY.lock().unwrap();
+                    toggle_pin_on(&mut hist, h_idx)
+                };
                 save_history();
                 rebuild_rows();
-                // Follow-pin setting: select the toggled entry (the POST-REORDER index),
-                // then rebuild once more to refresh the highlight.
-                if selection_after_pin(new_h_idx) {
-                    rebuild_rows();
-                }
-                // Pinning changes the row position; keep the detail open and follow the new
-                // selected row.
                 if detail_visible() {
                     show_detail_for_sel();
                 }
-                let msg = if now_pinned {
-                    t("clipboard.toast_pinned")
+                refresh_favorites_button();
+                let msg = if now_favorite {
+                    t("clipboard.toast_favorited")
                 } else {
-                    t("clipboard.toast_unpinned")
+                    t("clipboard.toast_unfavorited")
                 };
                 show_toast(&msg);
             }
@@ -4281,27 +3988,8 @@ unsafe fn container_key_down_inner(_self: *mut c_void, _cmd: Sel, event: *mut c_
                 show_detail_for_sel();
             }
             126 | 125 => {
-                // Up (126): at the first list entry (or no selection), jump focus back to the
-                // search field; clear the selection BEFORE entering so the highlight goes away
-                // (the controlTextDidBeginEditing: delegate also clears - belt and braces).
-                if keycode == 126 && (sel == 0 || sel == NO_SELECTION) {
-                    if let Some(f) = *SEARCH_FIELD.lock().unwrap() {
-                        // Clear only the previously selected row's highlight (incremental);
-                        // do not rebuild the whole list.
-                        set_picker_selection(NO_SELECTION);
-                        refresh_selection(sel, NO_SELECTION);
-                        if detail_visible() {
-                            refresh_detail_action_visuals();
-                        }
-                        let window = match *PICKER_WINDOW.lock().unwrap() {
-                            Some(w) => w.0,
-                            None => return,
-                        };
-                        // makeFirstResponder: returns BOOL ('B').
-                        let _: bool = msg_send![window, makeFirstResponder: f.0];
-                        return;
-                    }
-                }
+                // Up (126): plain list navigation. The search field keeps its own focus; the
+                // footer search no longer owns the arrow-jump path.
                 let previous = sel;
                 let idx = if let Some(next) = nav_arrow(keycode, sel, display_len) {
                     set_picker_selection(next);
@@ -4360,33 +4048,35 @@ unsafe fn container_key_down_inner(_self: *mut c_void, _cmd: Sel, event: *mut c_
                 retarget_detail_after_delete(incremental);
             }
             53 => {
-                if crate::clipboard::filter_popover_open() {
-                    dismiss_filter_popover();
-                    return;
-                }
-                // Esc: a pinned panel ignores the key entirely (design decision R1). The check is
-                // HERE, above the existing actions, not inside hide_picker(): otherwise Esc would
-                // still close the detail or clear the query on the way to a hide it no longer does.
-                if is_pinned() {
-                    return;
-                }
-                // Esc: with the detail open, the first press closes the detail (the picker
-                // and the query stay untouched).
-                if detail_visible() {
-                    hide_detail();
-                    return;
-                }
-                // Esc: a query gets cleared first (restoring the full list), a second press
-                // closes. The search-field-focused first level is handled by the
-                // NSSearchField subclass's cancelOperation:; this handles list focus.
-                let had_query = with_clipboard_ui(|ui| !ui.search_query.is_empty());
-                if had_query {
-                    // The shared path, so the field, the clear button and the scope labels all
-                    // agree; clearing the query by hand used to leave "results" on the buttons.
-                    clear_search();
-                    rebuild_rows();
-                } else {
-                    hide_picker();
+                match escape_level(
+                    detail_visible(),
+                    crate::clipboard::search_expanded(),
+                    crate::clipboard::favorites_mode(),
+                ) {
+                    EscapeLevel::Detail => {
+                        hide_detail();
+                        return;
+                    }
+                    EscapeLevel::Search => {
+                        clear_search();
+                        crate::clipboard::set_search_expanded(false);
+                        apply_search_visibility();
+                        unsafe { rebuild_rows() };
+                        if let Some(container) = picker_container_ptr() {
+                            if let Some(window) = *PICKER_WINDOW.lock().unwrap() {
+                                let _: bool = msg_send![window.0, makeFirstResponder: container];
+                            }
+                        }
+                        return;
+                    }
+                    EscapeLevel::Favorites => {
+                        crate::clipboard::set_favorites_mode(false);
+                        set_picker_selection(0);
+                        unsafe { rebuild_rows() };
+                        refresh_favorites_button();
+                        return;
+                    }
+                    EscapeLevel::Hide => hide_picker(),
                 }
             }
             _ => {}

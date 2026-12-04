@@ -71,12 +71,11 @@ PY
 }
 
 # Every workspace member must carry the same version. The bundle takes its version from the ROOT
-# manifest alone and writes it into both Info.plists, so a release that bumps only the root ships an
-# .app whose embedded crates (the Finder extension, its wire protocol) still claim the previous
-# version -- and nothing else in this script would notice. `cargo metadata` is read instead of the
-# manifests, so a member added under crates/ is covered without editing this check.
-# 所有 workspace 成员的版本必须与根 manifest 一致:打包只读根版本并写入两个 Info.plist,若只改根,
-# 内置的 Finder 扩展及其协议 crate 会停留在旧版本,脚本其余部分不会发现。
+# manifest alone, so a release that bumps only the root ships an .app whose embedded crates still
+# claim the previous version -- and nothing else in this script would notice. `cargo metadata` is
+# read instead of the manifests, so a member added under crates/ is covered without editing this.
+# 所有 workspace 成员的版本必须与根 manifest 一致:打包只读根版本,若只改根,
+# 内置 crate 会停留在旧版本。
 if ! workspace_version_mismatches "$VERSION"; then
   exit 1
 fi
@@ -118,21 +117,8 @@ fi
 BIN="target/release/oh-my-tab"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/PlugIns"
+mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/oh-my-tab"
-
-# Finder Sync app extension: a second binary, its own bundle and its own sandbox entitlement. It is
-# assembled here and signed after the app, because `codesign --deep` on the parent re-signs nested
-# code and would drop that entitlement (measured).
-APPEX_BIN="target/release/oh-my-tab-finder-ext"
-APPEX="$APP/Contents/PlugIns/Oh-My-Tab-Finder.appex"
-if [ ! -x "$APPEX_BIN" ]; then
-  echo "error: $APPEX_BIN not found; the Finder extension must be built with the app" >&2
-  exit 1
-fi
-mkdir -p "$APPEX/Contents/MacOS"
-cp "$APPEX_BIN" "$APPEX/Contents/MacOS/oh-my-tab-finder-ext"
-cp assets/FinderExtension/Info.plist "$APPEX/Contents/Info.plist"
 cp assets/Info.plist "$APP/Contents/Info.plist"
 
 # The production defaults remain unchanged; the dev release wrapper overrides these values so
@@ -165,18 +151,6 @@ fi
 # SPARKLE_BUILD_VERSION is still available for deterministic release/test builds.
 BUILD_VERSION="${SPARKLE_BUILD_VERSION:-$(date -u +%Y%m%d%H%M%S)}"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_VERSION" "$APP/Contents/Info.plist"
-
-# The extension is a nested bundle with its own identifier (the app's plus .FinderSync) and its own
-# version; both must track the app's, and OMTHostBundleIdentifier is what the extension uses to
-# derive the notification channel it talks to the app on.
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID.FinderSync" \
-  "$APPEX/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :OMTHostBundleIdentifier $BUNDLE_ID" \
-  "$APPEX/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" \
-  "$APPEX/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_VERSION" \
-  "$APPEX/Contents/Info.plist"
 
 # Optional release-time overrides. The public Ed25519 key is safe to ship in the app; the private
 # signing key must stay outside this repository and is only used when generating appcast.xml.
@@ -311,21 +285,6 @@ if [ "${RELEASE_SIGNING:-0}" = "1" ]; then
     echo "error: failed to sign embedded Sparkle code for notarization" >&2
     exit 1
   fi
-  # Inside-out: the extension is signed before the app that contains it. The notary rejects a
-  # nested bundle signed by a different team, and the extension's sandbox entitlement is what
-  # makes Finder accept it at all.
-  if ! codesign --force --options runtime --timestamp \
-    --sign "$CODESIGN_IDENTITY" \
-    --identifier "$BUNDLE_ID.FinderSync" \
-    --entitlements assets/FinderExtension/FinderExtension.entitlements \
-    "$APPEX"; then
-    echo "error: Developer ID signing failed for the Finder extension" >&2
-    exit 1
-  fi
-  if ! codesign -d --entitlements - "$APPEX" 2>&1 | grep -q 'app-sandbox'; then
-    echo "error: the signed Finder extension lost its sandbox entitlement" >&2
-    exit 1
-  fi
   if ! codesign --force --options runtime --timestamp \
     --sign "$CODESIGN_IDENTITY" "$APP"; then
     echo "error: Developer ID signing failed for $APP" >&2
@@ -359,18 +318,18 @@ else
   # The local development package accepts the self-signed identity only: ad-hoc has no stable
   # identity -- every rebuild loses the TCC grants and stops matching keychain items it created --
   # so signing failure terminates the build instead of degrading silently.
-  SIGN_IDENTITY="${SIGN_IDENTITY:-oh-my-tab-sign}"
-  if [ "$SIGN_IDENTITY" = "-" ]; then
+  # CI (a disposable runner) has no development identity and only needs a launchable artifact:
+  # ALLOW_ADHOC_SIGNING=1 explicitly opts into an ad-hoc signature there. Local packages still
+  # refuse it, because ad-hoc loses TCC grants and keychain ACLs across rebuilds.
+  if [ "${ALLOW_ADHOC_SIGNING:-0}" = "1" ]; then
+    SIGN_IDENTITY="-"
+  else
+    SIGN_IDENTITY="${SIGN_IDENTITY:-oh-my-tab-sign}"
+  fi
+  if [ "$SIGN_IDENTITY" = "-" ] && [ "${ALLOW_ADHOC_SIGNING:-0}" != "1" ]; then
     echo "error: SIGN_IDENTITY=- asks for ad-hoc signing, which is not accepted for development" >&2
     echo "       packages (it has no stable identity). Use the self-signed certificate or" >&2
     echo "       CODESIGN_IDENTITY / RELEASE_SIGNING=1 for a Developer ID build." >&2
-    exit 1
-  fi
-  if ! codesign --force --options runtime --sign "$SIGN_IDENTITY" \
-    --identifier "$BUNDLE_ID.FinderSync" \
-    --entitlements assets/FinderExtension/FinderExtension.entitlements \
-    "$APPEX"; then
-    echo "error: signing the Finder extension with '$SIGN_IDENTITY' failed" >&2
     exit 1
   fi
   if ! codesign --force --sign "$SIGN_IDENTITY" "$APP"; then
@@ -392,7 +351,13 @@ STAGING="$(mktemp -d)"
 cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 rm -f "$DMG"
-hdiutil create -volname "Oh-My-Tab" -srcfolder "$STAGING" -ov -format UDZO "$DMG" >/dev/null
+# The ZIP above is the artifact the CI workflow publishes; the DMG is a convenience for manual
+# drag-install and some runners cannot create a disk image. A DMG failure warns instead of failing
+# the build, so the verified ZIP is never lost to an optional format.
+if ! hdiutil create -volname "Oh-My-Tab" -srcfolder "$STAGING" -ov -format UDZO "$DMG" >/dev/null; then
+  echo "warning: DMG creation failed; the ZIP artifact is complete"
+  rm -f "$DMG"
+fi
 rm -rf "$STAGING"; STAGING=""
 
 echo "Install: open $DMG   then drag $APP_BASENAME to Applications"

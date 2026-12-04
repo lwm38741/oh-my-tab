@@ -123,8 +123,8 @@ WindowServer 字段。`--space-state-record` 让应用自建的 probe 窗口依�
 都是保守的那一条：只要 WindowServer 说窗口已回到屏幕，就不把它呈现为仍在最小化。当 ordered-in 字段读不到时，由 AX 读数单独决定，只有对
 AX 完全不发布的窗口才看 WindowServer 的 tag。
 
-缩略图：这类卡片**不会请求**新的抓图（本应用使用的私有抓图调用 `SLSHWCaptureWindowList` 抓不到不在活跃
-桌面上的窗口，参考实现也不会去请求），但会显示缓存里已有的那一张——那是它还在自己桌面上时抓到的。生产端把它过滤掉，渲染端照旧读缓存；e2e（M2）快照为此发布
+缩略图：这类卡片**不会请求**新的抓图（本应用使用的抓图调用 `SLSHWCaptureWindowList`，以及针对越过显示器
+的窗口所用的 `CGWindowListCreateImage`，都抓不到不在活跃桌面上的窗口；参考实现也不会去请求），但会显示缓存里已有的那一张——那是它还在自己桌面上时抓到的。生产端把它过滤掉，渲染端照旧读缓存；e2e（M2）快照为此发布
 `thumbnail_ready`，让这个行为可断言。连缓存帧一起拒绝是错的：两个桌面都去过的用户，大多数卡片本来就有
 一张，参考实现也是保留上一张缩略图。
 
@@ -147,6 +147,80 @@ CG 已经报告 `onscreen=true` **之后**紧接着做的成员查询，仍显�
 于是这类卡片完全没有反应。此前这里写的「前台切换返回成功但活跃 Space 不动」来自一个没有辅助功能信任的
 探针程序，是错的：该调用确实会切换，两个参考实现都依赖它。每次抬窗都会发布是哪条路径移动了 Space，
 `scripts/e2e/space-desktops.sh` 还会用「抑制应用激活」的一趟单独验证兜底，而不是靠推断。
+
+## 哪些进程会成为切换目标
+
+**app 扩展**会发布普通窗口，但进程无法被激活，于是卡片永远打不开。收集器在任何辅助功能调用之前
+就丢弃扩展进程（`app_identity::is_extension_process`），因为窗口本身没有任何线索。
+
+在 macOS 26 上、系统设置对应面板打开时实测。下面的命令列出 WindowServer 报告的全部窗口，再打印其中
+属于扩展的那些及其 layer、alpha 与 bounds；样例里的 pid 是那一次会话的，不属于本文档：
+
+```sh
+swift - <<'EOF'
+import AppKit
+import CoreGraphics
+let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]]
+for w in all {
+  let pid = w[kCGWindowOwnerPID as String] as? Int ?? -1
+  guard let app = NSRunningApplication(processIdentifier: pid_t(pid)),
+        (app.executableURL?.path ?? "").contains(".appex") else { continue }
+  print("pid=\(pid) layer=\(w[kCGWindowLayer as String] ?? "?") alpha=\(w[kCGWindowAlpha as String] ?? "?") bounds=\(w[kCGWindowBounds as String] ?? "?")")
+}
+EOF
+```
+
+```
+pid=6622 layer=0 alpha=1 bounds={740x923 at 577,93}   DisplaysExt.appex，6 个窗口
+pid=6629 layer=0 alpha=1 bounds={740x923 at 577,93}   LockScreen.appex，1 个窗口
+pid=12862 layer=0 alpha=1                             VPN.appex，2 个窗口
+```
+
+所有窗口规则都会放行它们：层级是普通层，表面不透明、尺寸正常。失败发生在上一层，也就是进程：
+
+```
+[raise] SLPS failed: _SLPSSetFrontProcessWithOptions pid=6629 status=-606   (procNotFound)
+[raise] activate fallback failed: pid=6629 activateWithOptions=false
+[raise] fast recovery exhausted: activate=false slps=false click=true attempts=2
+```
+
+同一张卡片上 `AXRaise` 却返回 `first_err=0`，这正是陷阱所在：辅助功能接受了请求，窗口依然没有
+上前，所以「raise 报告成功」不能当作「用户可以切过去」的证据。
+
+因此判据落在可执行文件的位置 `.appex/Contents/MacOS/`，既不依据窗口，也不依据
+`activationPolicy`。`prohibited` 看起来是自然的选择，但它是错的：同一台机器上有 12 个拥有窗口的
+进程报这个值，其中包括 `/Library/Input Methods/DoubaoIme.app` 下的豆包输入法，而输入法是合法的
+切换目标。路径判据不需要维护名单，就能把扩展区分开。用下面的命令可自行复核这个数量；
+`prohibited` 即 `NSApplicationActivationPolicyProhibited`，它是某一次会话的样本，不是常量：
+
+```sh
+swift - <<'EOF'
+import AppKit
+import CoreGraphics
+let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as! [[String: Any]]
+var owners = Set<pid_t>()
+for w in all { owners.insert(pid_t(w[kCGWindowOwnerPID as String] as? Int ?? -1)) }
+var byPolicy: [String: Int] = [:]
+for pid in owners {
+  guard let app = NSRunningApplication(processIdentifier: pid) else { continue }
+  let policy: String
+  switch app.activationPolicy {
+  case .regular: policy = "regular"
+  case .accessory: policy = "accessory"
+  case .prohibited: policy = "prohibited"
+  @unknown default: policy = "unknown"
+  }
+  byPolicy[policy, default: 0] += 1
+  if policy == "prohibited" { print("prohibited", pid, app.executableURL?.path ?? "?") }
+}
+print(byPolicy)
+EOF
+```
+
+三个参考实现都漏掉了这一类，理由各自值得记下：BetterCmdTab 丢弃
+`layer >= 20 || layer < 0`，alt-tab-macos 丢弃 *phantom* 窗口（已 ordered out 或 `alpha == 0`），
+DockDoor 用 `layer == 0` 加一条 bundle id 黑名单。三者都保留了扩展的窗口，因为三条规则描述的都是
+窗口，而窗口本身是正常的。
 
 ## 缩略图卡片尺寸
 
@@ -182,6 +256,39 @@ CG 已经报告 `onscreen=true` **之后**紧接着做的成员查询，仍显�
 做法——先接受最多一行 teaser 溢出再降档，并且不再让宽度上限跟随单个最大化窗口——登记在
 `docs/review-backlog.md`。
 
+## 缩略图抓图：在屏窗口与越过屏幕边缘的窗口
+
+抓图有两个入口，用哪一个由窗口本身决定：
+
+- 常规情况走私有 `SLSHWCaptureWindowList`（`thumbnail/capture.rs`），它会把窗口裁剪到它所在的那块显示器内。
+- 窗口有一部分落在所有显示器之外时走 `CGWindowListCreateImage`：它的 `CGRectNull` 边界表示「按窗口自身的
+  外接矩形」，因此屏幕外的那部分也会留在帧里。
+
+判定用窗口的 public CG bounds 与**显示器矩形并集**比较（`window_extent` → `rect_covered_by_rects`）：横跨两块
+相邻显示器的窗口仍算完整在屏；落在两块显示器外接矩形之内、却处在两者之间空隙里的窗口不算；菜单栏与 Dock 的
+预留区属于显示器（它们不会让窗口变成屏外）。窗口 bounds 或显示器集合读不到时走私有路径——「判断不了」永远
+不会被当成「部分在屏外」。
+
+2026-11-11 在 macOS 27.2.1 上实测：一个 1470x923 的窗口，底部 500pt 落在 1920x1080 显示器下方，用两种调用
+分别抓图——`CGWindowListCreateImage(CGRectNull, kCGWindowListOptionIncludingWindow, wid,
+kCGWindowImageBoundsIgnoreFraming)` 返回 2940x1846 px（完整窗口，屏外部分是真实内容），
+`SLSHWCaptureWindowList` 返回 2940x846 px（只有可见部分）。逐个试过的 `CGSWindowCaptureOptions` 位
+（bestResolution、nominal、fullSize、ignoreGlobalClipShape 及其组合）都返回裁剪后的尺寸，也就是说没有任何
+flag 能让私有调用不裁剪。
+
+`CGWindowListCreateImage` 在 macOS 14 废弃、macOS 15 obsoleted，且 macOS 15 发布说明写明使用这类抓图 API 的
+应用「can trigger system alerts indicating they might be able to collect detailed information about the
+user」。所以它只用于私有调用做不到的那一种情况，并且符号在运行时解析（`skylight.rs`）：未来某个 macOS 若
+删掉这个符号，应用会退回被裁剪的私有路径，而不是启动失败。
+
+来自完整窗口调用的帧也不会被直接当成「完整」：帧的宽高比会与窗口自身比较
+（`capture_matches_window_aspect`，±25%），宽高比仍只匹配可见部分的帧会按「比例异常」计数（缩略图 metrics
+行里的 `offscreen_aspect_anomaly`）并记日志。那只是裁剪的证据，不是「未命中即完整」的证明——等比裁剪不会
+改变比例，抓图期间窗口改尺寸也会让完整帧看起来异常——所以这个计数只用于诊断，不决定帧是否入库。头文件还写明：窗口读不到时（例如 sharing type 为
+`kCGWindowSharingNone`）会返回一张全透明的黑图；这种结果按无效处理，转而走私有调用。回归断言是 M2 runner
+`offscreen_capture_smoke`：它自建一个窗口，在挂在最低显示器下方的那一半画一块洋红色标记，再经生产路径
+`capture_window` 断言帧具有窗口的宽高比**且**仍包含那块标记——只断言尺寸的话，屏外部分被填黑的帧也会通过。
+
 ## 日志与内存诊断
 
 默认日志路径为 `~/Library/Logs/oh-my-tab/oh-my-tab.log`。活动文件达到 10 MB 后依次滚动为 `oh-my-tab.log.1` 到 `oh-my-tab.log.5`，每次启动写入会话标记；旧版按启动生成的日志和超过 30 天的旧备份会在启动时清理。
@@ -201,6 +308,8 @@ CG 已经报告 `onscreen=true` **之后**紧接着做的成员查询，仍显�
 有些蓝牙键盘的 HID 描述符也会声明指针用途，例如 Kzzi-i75 声明了完整的 Mouse 集合。设备下拉框会进一步检查蓝牙 **GAP Appearance**（0x03C1 = 键盘），数据来自 bluetoothd 写入 NVRAM 的缓存，并通过蓝牙地址与 HID 服务匹配。macOS 蓝牙面板的图标也使用这项数据。不在缓存中的设备（如刚配对的设备）以及非蓝牙设备，会回退到纯 HID 判定。
 
 设备连接或断开时，下拉框会刷新。插拔事件会经过防抖处理，延迟重查用于覆盖较短的 BLE 休眠和唤醒过程。
+
+枚举本身既不在主线程、也不在 HID tap 的线程上执行。一个 worker 独占 IOHID client 和所有慢步骤——新建 client 调度到 lane 自己的 runloop（与 tap 的 runloop 彻底解耦，tap 停止或重启都不再影响枚举），settle 轮询用 CFRunLoopRunInMode 现场泵它推进异步匹配，恢复批次还要再睡两次 50ms，属性读取是 CF 调用，重连后还要重新应用指针设置——每批结束后发布一份不可变快照。tap 用事件的 sender id 在快照的 registry-id 映射里查设备，设置页读同一份快照，因此两者都不会等 IOKit；查不到时只提交一次恢复请求。由归属失败触发的恢复先重枚举已调度的 client——重建会重新进入新 client 的匹配竞态——连续未治愈的尝试（所有记录过的 missed sender 枚举后仍未全部归属）把冷却从 2 秒退避到 60 秒，并在阈值后以每四次尝试一次的节奏换取有界的重建；真实插拔仍然立即重建并重新应用。debug 日志里的批次行记录原因、是否重建、设备数与映射数、以及累计 miss 次数（见 `src/mouse/device.rs`）。
 
 ## 剪贴板记录控制（暂停、排除的应用）
 

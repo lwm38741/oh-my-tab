@@ -3460,7 +3460,6 @@ mod tests {
             include_str!("settings/widgets.rs"),
             include_str!("clipboard/picker.rs"),
             include_str!("overlay/card_close.rs"),
-            include_str!("keystroke_display/panel.rs"),
         ];
         for source in sources {
             for line in source.lines().filter(|line| line.contains("setDuration:")) {
@@ -3478,7 +3477,6 @@ mod tests {
             include_str!("settings/widgets.rs"),
             include_str!("clipboard/picker.rs"),
             include_str!("overlay/card_close.rs"),
-            include_str!("keystroke_display/panel.rs"),
             include_str!("updater.rs"),
         ] {
             assert!(source.contains("reduce_motion_enabled()"));

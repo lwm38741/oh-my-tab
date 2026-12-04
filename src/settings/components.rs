@@ -2151,9 +2151,6 @@ pub(super) enum SettingsSidebarIcon {
     Switcher,
     Mouse,
     Clipboard,
-    KeyBindings,
-    KeystrokeDisplay,
-    FinderMenu,
     About,
 }
 
@@ -2166,9 +2163,6 @@ impl SettingsSidebarIcon {
             SettingsPageId::Switcher => Self::Switcher,
             SettingsPageId::Mouse => Self::Mouse,
             SettingsPageId::Clipboard => Self::Clipboard,
-            SettingsPageId::KeyBindings => Self::KeyBindings,
-            SettingsPageId::KeystrokeDisplay => Self::KeystrokeDisplay,
-            SettingsPageId::FinderMenu => Self::FinderMenu,
             SettingsPageId::About => Self::About,
         }
     }
@@ -2181,12 +2175,6 @@ impl SettingsSidebarIcon {
             // `doc.on.clipboard` has a dark overlapping foreground layer in the system glyph;
             // use the clean document outline so the sidebar stays visually balanced.
             Self::Clipboard => "doc.text",
-            // A command-key square: the page is about key chords and the behaviours they run.
-            Self::KeyBindings => "command.square",
-            Self::KeystrokeDisplay => "keyboard",
-            // The Finder menu is a folder-bound integration; folder is an SF Symbol available in
-            // every macOS this app supports.
-            Self::FinderMenu => "folder",
             Self::About => "info.circle",
         }
     }
@@ -2666,7 +2654,6 @@ mod tests {
     fn every_role_the_settings_pages_ask_for_has_a_visible_hover_on_the_card() {
         const MIN_HOVER_CONTRAST: f64 = 1.05;
         let sources = [
-            ("bindings.rs", include_str!("bindings.rs")),
             ("mapping.rs", include_str!("mapping.rs")),
             ("page_builder.rs", include_str!("page_builder.rs")),
         ];

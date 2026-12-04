@@ -407,7 +407,7 @@ pub(crate) fn list_fill_for_budget(pitches: &[f64], budget: f64) -> (usize, f64)
 /// options popover). Derived from the same constants the frames use, so a padding change cannot
 /// leave the strip and its controls disagreeing.
 pub(super) fn header_strip_h() -> f64 {
-    TOP_PAD_Y + SEARCH_H + SEARCH_GAP_Y
+    TOP_PAD_Y
 }
 
 /// The search field and the four header controls side by side in the header strip (flipped
@@ -794,6 +794,22 @@ pub(super) fn same_clip_entry_identity(a: &ClipEntry, b: &ClipEntry) -> bool {
     }
 }
 
+/// Where `entry` sits in a display list over `history`, by IDENTITY; `None` when it is not in it.
+///
+/// A selection is an index into the filtered list, and expiry or a lowered entry limit removes
+/// records BEFORE the selected one. Clamping the old index would therefore name a different record
+/// -- and the detail pane's save action reads the selection, so it would save the wrong entry. The
+/// callers carry the selection across such a change through this function instead.
+pub(super) fn display_index_of_entry(
+    history: &[ClipEntry],
+    filtered: &[usize],
+    entry: &ClipEntry,
+) -> Option<usize> {
+    filtered
+        .iter()
+        .position(|&index| same_clip_entry_identity(&history[index], entry))
+}
+
 /// Remove an entry without deleting its image cache, so a short-lived undo can restore it.
 pub(super) fn remove_entry_for_undo(history: &mut Vec<ClipEntry>, idx: usize) -> Option<ClipEntry> {
     let removed = history.get(idx).cloned()?;
@@ -997,15 +1013,7 @@ pub(super) fn record_text(
             copied_at: Some(now_secs()),
         },
     );
-    if history.len() > max {
-        // When trimming beyond the cap, drop the trimmed image entries' cache files too --
-        // but only when the hash is no longer referenced by a survivor (same-hash
-        // file/data entries may coexist and share the cache).
-        for dropped in &history[max..] {
-            cache_delete_for_removed(&history[..max], dropped);
-        }
-        history.truncate(max);
-    }
+    trim_to_max(history, max);
     super::bump_history_revision();
     true
 }
@@ -1092,15 +1100,7 @@ pub(super) fn record_image(
             copied_at: Some(now_secs()),
         },
     );
-    if history.len() > max {
-        // When trimming beyond the cap, drop the trimmed image entries' cache files too --
-        // but only when the hash is no longer referenced by a survivor (same-hash
-        // file/data entries may coexist and share the cache).
-        for dropped in &history[max..] {
-            cache_delete_for_removed(&history[..max], dropped);
-        }
-        history.truncate(max);
-    }
+    trim_to_max(history, max);
     super::bump_history_revision();
     true
 }
@@ -1137,16 +1137,13 @@ pub(super) fn unpin_entry(history: &mut Vec<ClipEntry>, idx: usize) -> usize {
 /// The new index feeds "follow-pin" selection -- the OLD index points at a different entry
 /// once the list is reordered, so it must not be used.
 pub(super) fn toggle_pin_on(history: &mut Vec<ClipEntry>, idx: usize) -> (bool, usize) {
-    let Some(entry) = history.get(idx) else {
+    let Some(entry) = history.get_mut(idx) else {
         return (false, idx);
     };
-    let pinned = entry.pinned;
-    let new_idx = if pinned {
-        unpin_entry(history, idx)
-    } else {
-        pin_entry(history, idx)
-    };
-    (!pinned, new_idx)
+    // The favorite flag only: the entry keeps its place in the timeline. The old pin semantics
+    // moved an entry to the front, which is exactly what the favorites page must not do.
+    entry.pinned = !entry.pinned;
+    (entry.pinned, idx)
 }
 
 /// Delete entry `idx` (out of range is ignored); an image entry's cache file goes too.
@@ -1305,5 +1302,74 @@ pub(super) fn max_entries() -> usize {
         .read()
         .map(|c| c.clipboard.max_entries as usize)
         .unwrap_or(50)
-        .clamp(1, 100)
+        .clamp(
+            crate::config::CLIPBOARD_MAX_ENTRIES_MIN as usize,
+            crate::config::CLIPBOARD_MAX_ENTRIES_MAX as usize,
+        )
+}
+
+/// Trim `history` to at most `max` entries, deleting the cache files of dropped image entries that
+/// no survivor still references. Returns how many entries were dropped.
+///
+/// The cap counts pinned entries too: they sit at the front, so trimming takes the tail first, and
+/// a pinned block larger than `max` is trimmed like any other (the rule recording applies).
+/// The picker's visible list: the query/kind filter, then the favorites page's pin filter.
+/// Kept pure so the favorites page and the All page derive from one ordered history.
+pub(super) fn visible_indices(history: &[ClipEntry], query: &str, favorites: bool) -> Vec<usize> {
+    let mut indices = filtered_indices(history, query, ClipFilter::All);
+    if favorites {
+        indices.retain(|&index| history[index].pinned);
+    }
+    indices
+}
+
+/// Restore the timeline order from `copied_at`: newest first, entries without a timestamp last,
+/// equal timestamps keep their existing relative order (stable sort).
+pub(super) fn sort_timeline(history: &mut [ClipEntry]) {
+    history.sort_by(|a, b| b.copied_at.unwrap_or(0).cmp(&a.copied_at.unwrap_or(0)));
+}
+
+pub(super) fn trim_to_max(history: &mut Vec<ClipEntry>, max: usize) -> usize {
+    if history.len() <= max {
+        return 0;
+    }
+    let mut removed = 0;
+    // From the oldest end, drop the unpinned entries first: a collection is not a reason to lose
+    // a favorite, and the limit is about the unpinned working set.
+    let mut index = history.len();
+    while history.len() > max && index > 0 {
+        index -= 1;
+        if !history[index].pinned {
+            let entry = history.remove(index);
+            cache_delete_for_removed(history, &entry);
+            removed += 1;
+        }
+    }
+    // All remaining entries are favorites and still over the hard cap: the limit is a hard
+    // guarantee (1..=500), so the oldest favorites go too.
+    while history.len() > max {
+        let entry = history.pop().unwrap();
+        cache_delete_for_removed(history, &entry);
+        removed += 1;
+    }
+    removed
+}
+
+/// The trim a changed entry limit applies: expiry FIRST, then the cap. Returns
+/// (expired, dropped).
+///
+/// The order is not cosmetic. An expired entry can sit in front of a live one -- unpinning moves an
+/// entry to the front of the unpinned block and keeps its original timestamp -- so trimming first
+/// would drop the LIVE neighbour to keep a record that is about to be deleted anyway, and the write
+/// that follows would remove both. The recording poll cleans expiry after recording for the same
+/// reason: a dead record must never hold a slot against the cap.
+pub(super) fn trim_history_to_limit(
+    history: &mut Vec<ClipEntry>,
+    max: usize,
+    now_secs: u64,
+    ttl_secs: Option<u64>,
+) -> (usize, usize) {
+    let expired = expire_entries(history, now_secs, ttl_secs);
+    let dropped = trim_to_max(history, max);
+    (expired, dropped)
 }

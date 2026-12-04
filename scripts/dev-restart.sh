@@ -135,7 +135,7 @@ for arg in "$@"; do
             echo "  --FLAG     every other --flag[=value] is forwarded to the app as well, e.g."
             echo "             scripts/dev-restart.sh --open-settings=about --force-onboarding"
             echo "  app switches in use: --open-settings[=<page>|<0..6>|1] (page = general|switcher|"
-            echo "             mouse|clipboard|key-bindings|keystroke-display|about; bare/1 = about),"
+            echo "             mouse|clipboard|about; bare/1 = about),"
             echo "             --force-onboarding,"
             echo "             --onboarding=reset, --no-onboarding, --fake-permissions=ax:0,sr:0,"
             echo "             --pseudo-locale, --layout-debug, --test-update-notice[=available],"
@@ -833,11 +833,6 @@ fi
 dev_inputs_fingerprint() {
     {
         shasum -a 256 "$build_target_dir/oh-my-tab" | awk '{ print $1 }'
-        # The extension is a second binary and a second bundle; both decide what gets signed.
-        shasum -a 256 "$build_target_dir/oh-my-tab-finder-ext" | awk '{ print $1 }'
-        find "$repo_dir/assets/FinderExtension" -type f 2>/dev/null | sort | while IFS= read -r asset; do
-            shasum -a 256 "$asset"
-        done
         printf 'profile=%s\nversion=%s\nfeed=%s\nkey=%s\nidentity=%s\n' \
             "$build_profile" "$dev_version" "$sparkle_feed_url" "${SPARKLE_PUBLIC_ED_KEY:-}" "$sign_identity"
         find "$repo_dir/assets/Info.plist" "$repo_dir/assets/AppIcon.icns" \
@@ -962,16 +957,6 @@ cp "$repo_dir/assets/AppIcon.icns" "$dev_app/Contents/Resources/AppIcon.icns"
 # buttons on a Chinese system (see the CFBundleLocalizations note in assets/Info.plist).
 # Copied before codesign so they are covered by the signature.
 cp -R "$repo_dir/assets/Resources/." "$dev_app/Contents/Resources/"
-# Finder Sync app extension (Contents/PlugIns/Oh-My-Tab-Finder.appex). Assembled unsigned: the
-# extension is signed inside-out before the app (see sign_dev_appex below), and the app is signed
-# without --deep so its seal records the extension by requirement rather than by cdhash.
-mkdir -p "$dev_appex/Contents/MacOS"
-cp "$build_target_dir/oh-my-tab-finder-ext" "$dev_appex_binary"
-cp "$repo_dir/assets/FinderExtension/Info.plist" "$dev_appex/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $dev_appex_bundle_id" \
-    "$dev_appex/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :OMTHostBundleIdentifier $dev_bundle_id" \
-    "$dev_appex/Contents/Info.plist"
 if [ -d "$repo_dir/assets/AppIcon.icon" ]; then
     cp -R "$repo_dir/assets/AppIcon.icon" "$dev_app/Contents/Resources/AppIcon.icon"
 fi

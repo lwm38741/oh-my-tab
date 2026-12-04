@@ -15,16 +15,6 @@ pub enum GlobalEvent {
     CmdShiftTabPressed,
     CmdReleased,
     ClipboardToggled,
-    // A binding fired: the payload is the action registry index (`Action::index`) together with the
-    // trigger that fired it, both crossing to the main thread through the bounded input aggregator.
-    // The trigger travels with the action so the consumer can confirm the press is still authorized
-    // against the config as it is *now* -- a press queued before an edit must not run a binding the
-    // user has since deleted or switched off.
-    BindingAction {
-        action: u16,
-        trigger: crate::key_bindings::Trigger,
-    },
-    KeystrokeDisplayWake,
 }
 
 // keyboard constants used by the window switcher
@@ -369,9 +359,6 @@ pub fn start() {
                 "Event monitor started. Listening for {} globally.",
                 shortcut
             );
-            // Starting after this session tap and using HEAD_INSERT keeps the display tap first
-            // in the same-level chain, before the switcher can swallow Cmd+Tab.
-            crate::keystroke_display::switcher_tap_started();
         },
     ));
 }

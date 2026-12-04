@@ -2745,12 +2745,7 @@ extern "C" fn open_information_update(_this: *mut c_void, _cmd: Sel, _sender: *m
 extern "C" fn skip_custom_update(_this: *mut c_void, _cmd: Sel, _sender: *mut c_void) {
     callback_guard::void("skip_custom_update", || {
         // Only the Installing prompt's button cancels an installation; the Downloaded prompt's Skip
-        // still only declines it, and neither may touch another update's transaction.
-        let (kind, target) = {
-            let state = UPDATE_UI_STATE.lock().unwrap();
-            (state.prompt_kind, state.prompt_target_build.clone())
-        };
-        crate::finder_menu::recovery::note_install_skipped(kind == 2, &target);
+        // still only declines it.
         unsafe { choose_custom_update(0) };
     });
 }
@@ -3040,16 +3035,6 @@ extern "C" fn show_update_found(
         unsafe {
             let information_only: bool = msg_send![item as *mut AnyObject, isInformationOnlyUpdate];
             let stage: isize = msg_send![state as *mut AnyObject, stage];
-            // Informational only: a found update is never a restore basis. Only Sparkle's install
-            // lifecycle (the updater delegate) may schedule a restore.
-            let target_build: *mut AnyObject = msg_send![item as *mut AnyObject, versionString];
-            let target_build = nsstring_to_string(target_build);
-            let display_version: *mut AnyObject =
-                msg_send![item as *mut AnyObject, displayVersionString];
-            crate::finder_menu::recovery::note_update_found(
-                &target_build,
-                &nsstring_to_string(display_version),
-            );
             // A scheduled background check that finds an update must not pop a window: post a
             // system notification instead and reply Later (reminded at the next check). Clicking
             // the banner opens Settings > About and starts a user-initiated check there.
@@ -3119,17 +3104,6 @@ extern "C" fn show_updater_error(
     callback_guard::void("show_updater_error", || {
         unsafe {
             log_sparkle_error("showUpdaterError", _error);
-            // Only an error that terminated a scheduled installation may revoke the Finder-extension
-            // restore transaction; a "no update" result or a later cycle must not (see recovery.rs).
-            let (error_code, error_domain) = if _error.is_null() {
-                (0, String::new())
-            } else {
-                let error = _error as *mut AnyObject;
-                let code: isize = msg_send![error, code];
-                let domain: *mut AnyObject = msg_send![error, domain];
-                (code, nsstring_to_string(domain))
-            };
-            crate::finder_menu::recovery::note_update_error(error_code, &error_domain);
             // When inline, offer a retry on the button and re-enable it; no popup is shown.
             if UPDATE_UI_STATE.lock().unwrap().host_view != 0 {
                 clear_inline_check();
@@ -3433,8 +3407,8 @@ extern "C" fn on_will_install_update(
     _updater: *mut AnyObject,
     item: *mut AnyObject,
 ) {
-    callback_guard::void("updater_will_install_update", || unsafe {
-        crate::finder_menu::recovery::note_install_scheduled(&update_item_build(item));
+    callback_guard::void("updater_will_install_update", || {
+        let _ = (item, _updater);
     });
 }
 
@@ -3447,8 +3421,8 @@ extern "C" fn on_will_install_update_on_quit(
     item: *mut AnyObject,
     _immediate_install: *mut AnyObject,
 ) -> Bool {
-    callback_guard::value("updater_will_install_update_on_quit", Bool::NO, || unsafe {
-        crate::finder_menu::recovery::note_install_scheduled(&update_item_build(item));
+    callback_guard::value("updater_will_install_update_on_quit", Bool::NO, || {
+        let _ = item;
         Bool::NO
     })
 }
@@ -3459,15 +3433,8 @@ extern "C" fn on_updater_did_abort(
     _updater: *mut AnyObject,
     error: *mut AnyObject,
 ) {
-    callback_guard::void("updater_did_abort", || unsafe {
-        let (code, domain) = if error.is_null() {
-            (0, String::new())
-        } else {
-            let code: isize = msg_send![error, code];
-            let domain: *mut AnyObject = msg_send![error, domain];
-            (code, nsstring_to_string(domain))
-        };
-        crate::finder_menu::recovery::note_update_error(code, &domain);
+    callback_guard::void("updater_did_abort", || {
+        let _ = error;
     });
 }
 

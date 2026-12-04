@@ -35,7 +35,7 @@ pub(crate) struct ThumbnailState {
 }
 
 pub(crate) struct ServiceMenuState {
-    pub(crate) items: [*mut AnyObject; 5],
+    pub(crate) items: [*mut AnyObject; 3],
 }
 
 // Fixed-title menu items (settings / reload / clear_caches / quit); re-titled in bulk by refresh_menu_titles on locale change.
@@ -52,9 +52,6 @@ pub(crate) struct MenuUi {
     pub(crate) thumbnail: Option<ThumbnailState>,
     pub(crate) services: Option<ServiceMenuState>,
     pub(crate) fixed: Option<FixedMenuItems>,
-    /// The clipboard pin item, tracked separately from the fixed-title items because its CHECK
-    /// state changes at runtime (the pin), not only its title.
-    pub(crate) clipboard_pin: Option<*mut AnyObject>,
     /// The clipboard pause/resume item. Its TITLE and glyph swap with the paused state, so it is
     /// tracked separately from the fixed-title items just like the pin.
     pub(crate) clipboard_pause: Option<*mut AnyObject>,
@@ -74,7 +71,6 @@ thread_local! {
         thumbnail: None,
         services: None,
         fixed: None,
-        clipboard_pin: None,
         clipboard_pause: None,
         status_item: None,
         app_menu_item: None,
@@ -555,31 +551,20 @@ pub(crate) fn set_thumbnail_mode(thumbnails_enabled: bool) {
     }
 }
 
-const SERVICE_MENU_TITLE_KEYS: [&str; 5] = [
+const SERVICE_MENU_TITLE_KEYS: [&str; 3] = [
     "menu.service_windows",
     "menu.service_mouse",
     "menu.service_clipboard",
-    "menu.service_key_bindings",
-    "menu.service_keystroke_display",
 ];
 
-const SERVICE_MENU_SYMBOLS: [&str; 5] = [
-    "rectangle.on.rectangle",
-    "computermouse",
-    "doc.text",
-    "command.square",
-    "keyboard",
-];
+const SERVICE_MENU_SYMBOLS: [&str; 3] = ["rectangle.on.rectangle", "computermouse", "doc.text"];
 
-/// The status-bar service switches. `KeyBindings` is one item over one master switch: window
-/// control and quick actions are a single feature now, and one item can only express one state.
+/// The status-bar service switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServiceToggle {
     Windows,
     Mouse,
     Clipboard,
-    KeyBindings,
-    KeystrokeDisplay,
 }
 
 impl ServiceToggle {
@@ -588,8 +573,6 @@ impl ServiceToggle {
             0 => Some(Self::Windows),
             1 => Some(Self::Mouse),
             2 => Some(Self::Clipboard),
-            3 => Some(Self::KeyBindings),
-            4 => Some(Self::KeystrokeDisplay),
             _ => None,
         }
     }
@@ -599,10 +582,6 @@ impl ServiceToggle {
             Self::Windows => cfg.windows.enabled,
             Self::Mouse => cfg.mouse.enabled,
             Self::Clipboard => cfg.clipboard.enabled,
-            // The binding master switch: the legacy sections are read-only now, so the menu drives
-            // the switch the engine actually consults.
-            Self::KeyBindings => cfg.key_bindings.enabled,
-            Self::KeystrokeDisplay => cfg.keystroke_display.enabled,
         }
     }
 
@@ -611,8 +590,6 @@ impl ServiceToggle {
             Self::Windows => cfg.windows.enabled = enabled,
             Self::Mouse => cfg.mouse.enabled = enabled,
             Self::Clipboard => cfg.clipboard.enabled = enabled,
-            Self::KeyBindings => cfg.key_bindings.enabled = enabled,
-            Self::KeystrokeDisplay => cfg.keystroke_display.enabled = enabled,
         }
     }
 }
@@ -658,7 +635,7 @@ unsafe fn make_menu_item(
 
 /// Build the directly expanded service-toggle section between Settings and shortcut mode.
 pub(crate) unsafe fn build_service_menu(menu: *mut AnyObject, target: *mut AnyObject) {
-    let items: [*mut AnyObject; 5] = std::array::from_fn(|index| {
+    let items: [*mut AnyObject; 3] = std::array::from_fn(|index| {
         let item = make_menu_item(
             target,
             &t(SERVICE_MENU_TITLE_KEYS[index]),
@@ -686,7 +663,7 @@ pub(crate) fn refresh_service_menu() {
     // The pause item lives beside the service switches but carries its own state; refresh it here
     // so enabling/disabling the module also updates whether it can be pressed.
     refresh_clipboard_pause_item();
-    let enabled: [bool; 5] = {
+    let enabled: [bool; 3] = {
         let cfg = CONFIG.read().unwrap();
         std::array::from_fn(|index| {
             ServiceToggle::from_tag(index as isize)
@@ -721,54 +698,6 @@ pub(crate) fn refresh_service_menu() {
                 "service menu titles are set in full; a compacted title would need a tooltip outlet"
             );
         }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The clipboard pin menu item
-// ---------------------------------------------------------------------------------------------
-
-/// The item's localized title key.
-const CLIPBOARD_PIN_TITLE_KEY: &str = "menu.pin_clipboard";
-/// The item's SF Symbol, matching the corner button's glyph family.
-const CLIPBOARD_PIN_SYMBOL: &str = "pin";
-
-/// Add the "show and pin clipboard history" item.
-///
-/// Deliberately its own item and its own state, not a sixth entry in the service array: those
-/// switches write persisted configuration, while the pin is in-process state that lasts until the
-/// app restarts (decision G). The action is idempotent, not a toggle - unpinned shows and pins,
-/// pinned-but-visible does nothing, pinned-but-hidden brings it back at the frozen height - so the
-/// menu can never leave the user without the way back the design relies on.
-pub(crate) unsafe fn build_clipboard_pin_item(
-    menu: *mut AnyObject,
-    target: *mut AnyObject,
-) -> *mut AnyObject {
-    let item = make_menu_item(
-        target,
-        &t(CLIPBOARD_PIN_TITLE_KEY),
-        sel!(handlePinClipboard:),
-        0,
-        Some(CLIPBOARD_PIN_SYMBOL),
-    );
-    let _: () = msg_send![item, setState: 0isize];
-    let _: () = msg_send![menu, addItem: item];
-    item
-}
-
-/// Mirror the pin in the menu bar's item. Called from both surfaces that change the pin (the corner
-/// button and the menu action itself), so they cannot disagree.
-pub(crate) fn refresh_clipboard_pin_item() {
-    let item = with_menu_ui(|ui| ui.clipboard_pin);
-    let Some(item) = item else {
-        return;
-    };
-    unsafe {
-        set_menu_item_full_title(item, &t(CLIPBOARD_PIN_TITLE_KEY));
-        let _: () = msg_send![
-            item,
-            setState: if crate::clipboard::is_pinned() { 1isize } else { 0isize }
-        ];
     }
 }
 
@@ -850,16 +779,6 @@ pub(crate) extern "C" fn handle_pause_clipboard(
     });
 }
 
-/// The menu action: show and pin. Idempotent by design (see `build_clipboard_pin_item`).
-pub(crate) extern "C" fn handle_pin_clipboard(_self: *mut c_void, _cmd: Sel, _sender: *mut c_void) {
-    crate::callback_guard::void("handle_pin_clipboard", || {
-        if !CONFIG.read().unwrap().clipboard.enabled {
-            // The entry follows the module switch; it never turns recording on as a side effect.
-            return;
-        }
-        crate::clipboard::show_and_pin_for_menu();
-    });
-}
 pub(crate) extern "C" fn handle_toggle_service(_self: *mut c_void, _cmd: Sel, sender: *mut c_void) {
     crate::callback_guard::void("handle_toggle_service", || {
         if sender.is_null() {

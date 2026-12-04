@@ -91,12 +91,6 @@ const SITES: &[Site] = &[
         runner: "--smoke-clipboard",
     },
     Site {
-        id: "LT1-A12",
-        content_state: "keystroke-display-text",
-        source: "keystroke_display/panel.rs:add_badge_label",
-        runner: "--smoke-keystroke-display-panel",
-    },
-    Site {
         id: "LT1-A13",
         content_state: "onboarding-single-line-label",
         source: "onboarding.rs:add_label",
@@ -221,7 +215,6 @@ mod tests {
                 "settings/select.rs" => include_str!("settings/select.rs"),
                 "clipboard/text_style.rs" => include_str!("clipboard/text_style.rs"),
                 "clipboard/detail.rs" => include_str!("clipboard/detail.rs"),
-                "keystroke_display/panel.rs" => include_str!("keystroke_display/panel.rs"),
                 "onboarding.rs" => include_str!("onboarding.rs"),
                 "overlay.rs" => include_str!("overlay.rs"),
                 "overlay/cards.rs" => include_str!("overlay/cards.rs"),

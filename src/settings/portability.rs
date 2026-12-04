@@ -195,7 +195,6 @@ pub(super) fn restore_local_fields(imported: &mut Config, local: &Config) {
     imported.startup.launch_at_login = local.startup.launch_at_login;
     imported.logging.file_path = local.logging.file_path.clone();
     imported.clipboard.enabled = local.clipboard.enabled;
-    imported.keystroke_display.position = local.keystroke_display.position;
     // A tighter cap or TTL silently truncates or expires records that are already on disk, and
     // clear_on_quit deletes them at exit. Those are storage decisions about the local history, not
     // layout preferences, so they stay with the machine that owns the records.
@@ -349,45 +348,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pre_release_export_still_seeds_its_bindings() {
-        // Older-app -> newer-app: v0.2.5 wrote neither [key_bindings] nor the newer sections, only
-        // the two legacy group tables. The loader's seeding must turn them into a binding list, or
-        // an old backup would import with every custom shortcut silently gone.
-        let content = format!(
-            "{EXPORT_MARKER}\n# format = 1\n\n[window_control]\nenabled = true\nup = false\n[quick_actions]\nenabled = true\nopen_finder = true\n"
-        );
-        let parsed = parse_export(&content).expect("a legacy export must import");
-        let items = parsed
-            .config
-            .key_bindings
-            .items
-            .as_ref()
-            .expect("the legacy switches must seed a binding list");
-        assert!(!items.is_empty(), "seeded bindings must not be empty");
-        // Each legacy direction becomes its own row, and the row's own switch is preserved: the
-        // file turned `window_control.up` off, so snap_up must come back disabled rather than
-        // silently re-armed by the master switch.
-        let by_action = |action: &str| {
-            items
-                .iter()
-                .find(|entry| entry.action == action)
-                .unwrap_or_else(|| panic!("{action} missing from seeded list: {items:?}"))
-        };
-        assert!(
-            !by_action("window.snap_up").enabled,
-            "a legacy row the file disabled must stay disabled"
-        );
-        assert!(
-            by_action("window.snap_down").enabled,
-            "a legacy row the file enabled must stay enabled"
-        );
-        assert!(
-            by_action("quick.open_finder").enabled,
-            "the quick-actions table must seed too"
-        );
-    }
-
-    #[test]
     fn the_local_fields_survive_an_import() {
         let mut local = Config::default();
         local.startup.launch_at_login = true;
@@ -396,8 +356,6 @@ mod tests {
         local.clipboard.max_entries = 90;
         local.clipboard.auto_expire_days = 7;
         local.clipboard.clear_on_quit = false;
-        local.keystroke_display.position =
-            Some(crate::config::KeystrokeDisplayPosition { x: 12.0, y: 34.0 });
 
         // An export from another machine that disagrees about every one of them.
         let mut other = Config::default();
@@ -407,7 +365,6 @@ mod tests {
         other.clipboard.max_entries = 5;
         other.clipboard.auto_expire_days = 0;
         other.clipboard.clear_on_quit = true;
-        other.keystroke_display.position = None;
         other.appearance.theme = "light".into();
 
         let mut imported = parse_export(&export_of(&other)).expect("import").config;
@@ -422,7 +379,6 @@ mod tests {
         assert_eq!(imported.clipboard.max_entries, 90);
         assert_eq!(imported.clipboard.auto_expire_days, 7);
         assert!(!imported.clipboard.clear_on_quit);
-        assert!(imported.keystroke_display.position.is_some());
         // A genuinely portable setting still follows the file.
         assert_eq!(imported.appearance.theme, "light");
     }

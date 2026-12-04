@@ -23,11 +23,10 @@ const WORKSPACE_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 #[cfg(test)]
 pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The workspace members whose manifest carries its own version. The root package is `.`, whose
-/// version IS the expected value, so it is not listed.
+/// The workspace members whose manifest carries its own version. The app is the only member, and
+/// its root manifest IS the expected value, so nothing is listed here.
 #[cfg(test)]
-pub(crate) const WORKSPACE_MEMBERS: &[&str] =
-    &["finder-ext/Cargo.toml", "crates/finder-protocol/Cargo.toml"];
+pub(crate) const WORKSPACE_MEMBERS: &[&str] = &[];
 
 /// A diagnostic for a manifest whose version cannot be read, or that contains no `[package]` table.
 #[cfg(test)]
@@ -245,25 +244,6 @@ version = "0.4.1"
             "workspace members disagree with the root Cargo.toml (app version {APP_VERSION}): {mismatches:?}\n\
              Bump every member's version together, or the .app ships a bundle whose embedded crates \
              carry another version."
-        );
-    }
-
-    /// The list must not silently become empty: an empty member list would agree with everything.
-    #[test]
-    fn the_member_list_is_not_empty() {
-        assert!(!WORKSPACE_MEMBERS.is_empty());
-    }
-
-    /// Counter-example: every member reported against a wrong expected version means the reader
-    /// actually reached all of them; a reader that found nothing would report zero mismatches.
-    #[test]
-    fn a_wrong_expected_version_reports_every_member() {
-        let root = Path::new(WORKSPACE_ROOT);
-        let mismatches = version_mismatches(root, "0.0.0-not-a-real-version");
-        assert_eq!(
-            mismatches.len(),
-            WORKSPACE_MEMBERS.len(),
-            "a wrong expected version must be reported for every member: {mismatches:?}"
         );
     }
 }

@@ -147,32 +147,19 @@ fn supervise() {
 fn stop_services() {
     // Store the global gate before this function is called, so callbacks already in flight
     // immediately become pass-through while each module disables its Mach port.
-    crate::keystroke_display::stop();
     crate::event_monitor::stop();
     crate::mouse::stop();
-    crate::key_bindings::stop();
     crate::settings::cancel_recording_from_main();
 }
 
 fn start_configured_services() {
     crate::event_monitor::start();
-    crate::keystroke_display::start();
     let config = match crate::config::CONFIG.read() {
         Ok(config) => config.clone(),
         Err(_) => return,
     };
     if config.mouse.enabled || crate::dev_flags::present("smooth-scroll-force-on") {
         crate::mouse::start();
-    }
-    // One engine serves both groups. Publishing belongs to the main thread (`apply_config_change`
-    // does it for every change, including startup): a table built from a clone taken here could
-    // overwrite a newer one published while this thread was working, which would silently revive
-    // bindings the user had just switched off. Starting is this thread's business, and `start`
-    // re-reads the live config, so a late request cannot boot the engine for a disabled feature.
-    // The tap serves the bindings AND the panel's own action keys; the same predicate decides
-    // whether it must run, so neither feature can be left inert by the other's switch.
-    if crate::key_bindings::enabled_in(&config) || crate::panel_actions::configured_in(&config) {
-        crate::key_bindings::start();
     }
 }
 

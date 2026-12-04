@@ -238,6 +238,7 @@ extern "C" {
         bitmap_info: u32,
     ) -> *mut c_void;
     pub(crate) fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *const c_void);
+    pub(crate) fn CGContextClearRect(ctx: *mut c_void, rect: CGRect);
     pub(crate) fn CGBitmapContextCreateImage(ctx: *mut c_void) -> *const c_void;
     pub(crate) fn CGBitmapContextGetData(ctx: *mut c_void) -> *mut c_void;
     /// A +1 rounded-rect path (pass a null transform for identity). Core Graphics object, not an
@@ -1550,7 +1551,7 @@ mod dynamic_class_tests {
     fn converted_class_getters_register_through_the_typed_helper() {
         // Files whose class getters were converted. Adding a file here is how a new conversion
         // joins the gate; a conversion that is reverted fails the assertion below.
-        let sources: [(&str, &str); 11] = [
+        let sources: [(&str, &str); 10] = [
             ("pointer_locator.rs", include_str!("pointer_locator.rs")),
             ("glass.rs", include_str!("glass.rs")),
             ("settings/tooltip.rs", include_str!("settings/tooltip.rs")),
@@ -1568,10 +1569,6 @@ mod dynamic_class_tests {
             (
                 "clipboard/text_style.rs",
                 include_str!("clipboard/text_style.rs"),
-            ),
-            (
-                "keystroke_display/panel.rs",
-                include_str!("keystroke_display/panel.rs"),
             ),
             ("ui/corner_glyph.rs", include_str!("ui/corner_glyph.rs")),
         ];

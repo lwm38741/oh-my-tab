@@ -354,7 +354,6 @@ pub(super) fn notify_main(sel: Sel) {
 /// Defensive recording cancel: when the settings window OKs/cancels/closes while a
 /// recording is in progress, reset the state so nothing lingers.
 pub(crate) fn cancel_recording_from_main() {
-    let binding_recording = *REC_MODE.lock().unwrap() == RecMode::KeyBinding;
     if *REC_STAGE.lock().unwrap() != RecStage::Idle {
         *REC_STAGE.lock().unwrap() = RecStage::Idle;
         *REC_MODS.lock().unwrap() = 0;
@@ -368,16 +367,6 @@ pub(crate) fn cancel_recording_from_main() {
                 crate::event_tap::CFRunLoopStop(rl);
             }
         }
-    }
-    // The tap can be stopped under an in-flight key-binding recording (window close, service
-    // stop). Only the state is reset here: this runs on the permission supervisor's thread as well
-    // as on the main thread, and the settings UI may only be touched from the main one, so the add
-    // row's cleanup is marshalled through the same selector a cancellation uses.
-    let bindings_idle = reset_key_binding_recording_state();
-    // A draft (recorded, not yet confirmed) has to be cleared too, and it is not a mode -- the
-    // recording already finished, so only the draft check can see it.
-    if binding_recording || bindings_idle || super::bindings::has_draft() {
-        notify_main(sel!(handleRecordingCancelled:));
     }
 }
 
@@ -816,10 +805,6 @@ fn roll_back_recording_session() {
     let mode = *REC_MODE.lock().unwrap();
     roll_back_recording_state();
     match mode {
-        RecMode::KeyBinding => {
-            // The page disables its controls while a recording is in flight.
-            super::bindings::update_panel_ok();
-        }
         RecMode::ClipboardShortcut => {
             // The clipboard row shows a recording prompt; put it back to idle.
             super::set_clipboard_shortcut_recording_ui(false, None);
@@ -849,9 +834,7 @@ fn roll_back_recording_state() {
     // Read the mode BEFORE clearing it: the key-binding cleanup is guarded by the mode, so
     // clearing it first makes that call a no-op (found in review).
     let was_active = *REC_STAGE.lock().unwrap() != RecStage::Idle;
-    let was_binding = *REC_MODE.lock().unwrap() == RecMode::KeyBinding;
     *REC_STAGE.lock().unwrap() = RecStage::Idle;
-    *REC_PENDING_ACTION.lock().unwrap() = None;
     *REC_MODS.lock().unwrap() = 0;
     REC_DESC.lock().unwrap().clear();
     REC_COMPLETED_DESC.lock().unwrap().clear();
@@ -859,9 +842,6 @@ fn roll_back_recording_state() {
     crate::mouse::event_tap::RECORDING.store(false, Ordering::Relaxed);
     if was_active {
         disable_rec_tap();
-    }
-    if was_binding {
-        let _ = reset_key_binding_recording_state();
     }
     *REC_MODE.lock().unwrap() = RecMode::Idle;
 }
@@ -1379,13 +1359,6 @@ pub(crate) extern "C" fn handle_recording_finished(
                     log_debug!("[mouse] panel combo recorded");
                 }
             }
-            RecMode::KeyBinding => {
-                if unbindable {
-                    super::bindings::recording_unbindable(&t("errors.shortcut_key_unbindable"));
-                } else {
-                    finish_key_binding_recording(&desc);
-                }
-            }
             RecMode::ClipboardShortcut if unbindable => {
                 // Same honest report as the Key Bindings panel: this row's error surface would
                 // otherwise quote an empty chord.
@@ -1395,31 +1368,32 @@ pub(crate) extern "C" fn handle_recording_finished(
                 );
             }
             RecMode::ClipboardShortcut => {
-                // The chord is checked against the effective config, so it cannot take a chord a
-                // binding holds or one the app switcher owns.
-                let status = {
+                // The chord cannot take the app switcher's own modifier+Tab chord.
+                let parsed = crate::mouse::shortcut::parse_shortcut(&desc);
+                let switcher_flag = {
                     let cfg = crate::config::CONFIG.read().unwrap();
-                    crate::key_bindings::clipboard_shortcut_status(
-                        &desc,
-                        cfg.key_bindings.items.as_deref().unwrap_or(&[]),
-                        crate::key_bindings::modifier_flag(&cfg.keyboard.modifier),
-                    )
-                };
-                let error = match status {
-                    Ok(_) => {
-                        super::apply_recorded_clipboard_shortcut(&desc);
-                        None
+                    match cfg.keyboard.modifier.as_str() {
+                        "command" => crate::mouse::shortcut::FLAG_CMD,
+                        _ => crate::mouse::shortcut::FLAG_ALT,
                     }
-                    Err(crate::key_bindings::ClipboardStatus::Invalid) => Some(tf(
+                };
+                let conflict = matches!(
+                    parsed,
+                    Ok(shortcut) if shortcut.keycode == 48 && shortcut.flags == switcher_flag
+                );
+                let error = if parsed.is_err() {
+                    Some(tf(
                         "errors.clipboard_shortcut_invalid",
                         &[(
                             "value",
                             crate::mouse::shortcut::display_shortcut(&desc).as_str(),
                         )],
-                    )),
-                    Err(crate::key_bindings::ClipboardStatus::Conflict) => {
-                        Some(t("errors.clipboard_shortcut_conflict"))
-                    }
+                    ))
+                } else if conflict {
+                    Some(t("errors.clipboard_shortcut_conflict"))
+                } else {
+                    super::apply_recorded_clipboard_shortcut(&desc);
+                    None
                 };
                 super::set_clipboard_shortcut_recording_ui(false, error.as_deref());
             }
@@ -1431,7 +1405,7 @@ pub(crate) extern "C" fn handle_recording_finished(
         *REC_MODE.lock().unwrap() = RecMode::Idle;
         *REC_STAGE.lock().unwrap() = RecStage::Idle;
         // The mode is settled now, so the panel can be told the truth about its buttons.
-        refresh_panel_after_recording();
+        unsafe { update_mapping_panel() };
     });
 }
 
@@ -1445,17 +1419,12 @@ pub(crate) extern "C" fn handle_recording_cancelled(
         if *REC_MODE.lock().unwrap() == RecMode::ClipboardShortcut {
             super::set_clipboard_shortcut_recording_ui(false, None);
         }
-        // Unconditional: the caller may already have reset the mode (that is exactly what the
-        // background cancellation path does), and `recording_ended` is idempotent -- it clears a draft
-        // if one is waiting and puts the add row back otherwise.
-        super::bindings::recording_ended();
-        reset_key_binding_recording_state();
         REC_COMPLETED_DESC.lock().unwrap().clear();
         *REC_STAGE.lock().unwrap() = RecStage::Idle;
         // Same ordering rule as the completed path: the panel's buttons depend on the recording mode,
         // so they are refreshed only once it has been reset -- otherwise a cancelled recording leaves
         // the record button disabled and the user cannot try again.
-        refresh_panel_after_recording();
+        unsafe { update_mapping_panel() };
         log_debug!("[mouse] button-mapping recording cancelled");
     });
 }
@@ -1484,86 +1453,6 @@ pub(crate) extern "C" fn handle_clipboard_shortcut_record(
         log_debug!("[settings] clipboard shortcut recording started");
         spawn_recording_thread();
     });
-}
-
-/// Start a recording for a new key binding: the Key Bindings page's "Record Shortcut".
-///
-/// Shares the recorder with the clipboard shortcut and the mouse mappings, so Esc handling and tap
-/// teardown are the same in all three. The engine's in-flight press and gesture state is reset on
-/// entry and on every exit, so a press swallowed just before the recorder opened cannot stay
-/// swallowed, and two modifier taps on either side of a recording cannot read as one gesture.
-pub(crate) unsafe fn start_key_binding_recording(action: crate::key_bindings::Action) {
-    if *REC_STAGE.lock().unwrap() != RecStage::Idle {
-        return;
-    }
-    *REC_PENDING_ACTION.lock().unwrap() = Some(action);
-    REC_DESC.lock().unwrap().clear();
-    REC_COMPLETED_DESC.lock().unwrap().clear();
-    *REC_MODS.lock().unwrap() = 0;
-    *REC_MODE.lock().unwrap() = RecMode::KeyBinding;
-    *REC_CAPTURED_KEY.lock().unwrap() = None;
-    REC_CAPTURED_KEY_UP.store(false, Ordering::SeqCst);
-    *REC_STAGE.lock().unwrap() = RecStage::WaitingCombo;
-    REC_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
-    crate::mouse::event_tap::RECORDING.store(true, Ordering::Relaxed);
-    crate::key_bindings::reset_input_state();
-    super::bindings::set_add_message(None);
-    super::bindings::update_panel_ok();
-    log_debug!("[settings] key-binding recording started");
-    spawn_recording_thread();
-}
-
-/// Finish a key-binding recording: turn the chord into a draft the add row asks the user to
-/// confirm, so nothing is written by the act of recording alone.
-fn finish_key_binding_recording(desc: &str) {
-    let action = REC_PENDING_ACTION.lock().unwrap().take();
-    let result = match action {
-        Some(action) => super::bindings::recording_captured(action, desc),
-        None => Err(t("settings.binding_record_failed")),
-    };
-    if let Err(error) = &result {
-        super::bindings::set_add_message(Some(error));
-    }
-    crate::key_bindings::reset_input_state();
-    // The recorder is done, but `REC_MODE` is still `KeyBinding` here (the caller sets it back to
-    // `Idle` after this returns). Refreshing the panel now would compute OK from the stale mode and
-    // leave it disabled after a perfectly good recording, so the refresh is deferred to the caller's
-    // post-transition hook.
-    log_debug!(
-        "[settings] key-binding recording finished (draft accepted={})",
-        result.is_ok()
-    );
-}
-
-/// Refresh the panel now that a recording has fully finished (`REC_MODE` back to `Idle`). Split
-/// from `finish_key_binding_recording` because the panel's enabled state depends on that mode.
-pub(crate) fn refresh_panel_after_recording() {
-    super::bindings::update_panel_ok();
-}
-
-/// Whether a binding recording or a draft is waiting: used by the page switch, since neither
-/// belongs to a page the user has left.
-pub(crate) fn pending_binding_recording() -> bool {
-    *REC_MODE.lock().unwrap() == RecMode::KeyBinding || super::bindings::has_draft()
-}
-
-/// Whether the *recorder* is running, ignoring any draft. Distinct from
-/// `pending_binding_recording` because the panel's close path asks this while a draft may still be
-/// live, so folding the draft in would make the answer depend on what the caller is about to clear.
-pub(crate) fn binding_recording_pending() -> bool {
-    *REC_MODE.lock().unwrap() == RecMode::KeyBinding
-}
-
-/// Leave any in-flight key-binding recording, state only: safe on any thread, and idempotent.
-/// Returns whether something was actually in flight.
-pub(crate) fn reset_key_binding_recording_state() -> bool {
-    if *REC_MODE.lock().unwrap() != RecMode::KeyBinding {
-        return false;
-    }
-    *REC_MODE.lock().unwrap() = RecMode::Idle;
-    *REC_PENDING_ACTION.lock().unwrap() = None;
-    crate::key_bindings::reset_input_state();
-    true
 }
 
 #[cfg(test)]

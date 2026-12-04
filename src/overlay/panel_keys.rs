@@ -111,12 +111,9 @@ pub(crate) fn publish_panel_snapshot(visible: bool) {
         if !on {
             return None;
         }
-        // A layout that produces no such character on any key falls back to that action's ANSI
-        // position, decided per action, so one unresolvable key never disables the others.
-        Some(
-            crate::keystroke_display::mapping::keycode_for_character(action.character())
-                .unwrap_or_else(|| action.ansi_keycode()),
-        )
+        // The panel action keys follow their ANSI positions: the layout translator lived in the
+        // removed keystroke-display module, and the ANSI position is the documented fallback.
+        Some(action.ansi_keycode())
     };
     let mut keymap = PanelKeymap::default();
     for (action, on) in [

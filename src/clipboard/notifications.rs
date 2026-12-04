@@ -135,12 +135,6 @@ pub(super) unsafe fn observer() -> *mut AnyObject {
             );
             class_addMethod(
                 cls,
-                sel!(togglePanelPin:),
-                toggle_panel_pin as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
                 sel!(togglePauseRecording:),
                 toggle_pause_recording as *mut c_void,
                 types.as_ptr(),
@@ -197,6 +191,18 @@ pub(super) unsafe fn observer() -> *mut AnyObject {
                 cls,
                 sel!(toggleFilterPopover:),
                 toggle_filter_popover as *mut c_void,
+                types.as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel!(togglePickerSearch:),
+                toggle_picker_search as *mut c_void,
+                types.as_ptr(),
+            );
+            class_addMethod(
+                cls,
+                sel!(toggleFavoritesPage:),
+                toggle_favorites_page as *mut c_void,
                 types.as_ptr(),
             );
             class_addMethod(
@@ -772,7 +778,7 @@ unsafe fn remove_outside_click_monitor() {
 /// arrive and this callback is the only thing that can close it.
 fn handle_outside_click_event(event: *mut AnyObject) {
     unsafe {
-        if super::is_pinned() || !super::picker_is_visible() {
+        if !super::picker_is_visible() {
             return;
         }
         let Some(window) = *super::PICKER_WINDOW.lock().unwrap() else {
@@ -809,7 +815,7 @@ pub(super) extern "C" fn clipboard_outside_click(_self: *mut c_void, _cmd: Sel) 
         if !super::showing_is_current(generation) {
             return;
         }
-        if super::is_pinned() || !super::picker_is_visible() {
+        if !super::picker_is_visible() {
             return;
         }
         hide_picker();
@@ -865,13 +871,8 @@ unsafe fn panel_group_contains(point: NSPoint) -> bool {
 /// while pinned, which is exactly the event the pin exists to ignore.
 extern "C" fn window_did_resign_key(_self: *mut c_void, _cmd: Sel, _note: *mut c_void) {
     callback_guard::void("window_did_resign_key", || {
-        if super::is_pinned() {
-            // A pinned panel can remain open while the user changes apps. Capture the new external app
-            // as focus leaves the panel so a later row click targets the app the user switched to.
-            super::paste_handback::capture_external_target();
-            unsafe { super::set_picker_glass_inactive(true) };
-            return;
-        }
+        unsafe { super::set_picker_glass_inactive(true) };
+        super::paste_handback::capture_external_target();
         hide_picker();
     });
 }
@@ -1685,12 +1686,7 @@ pub(super) fn undo_deleted_clipboard_entry() -> Option<ClipEntry> {
     let mut history = CLIP_HISTORY.lock().unwrap();
     let (_, inserted) = restore_entry_at(&mut history, pending.entry, pending.original_index);
     let max = max_entries();
-    if history.len() > max {
-        let dropped: Vec<ClipEntry> = history.drain(max..).collect();
-        for entry in &dropped {
-            cache_delete_for_removed(&history, entry);
-        }
-    }
+    trim_to_max(&mut history, max);
     let restored_h_idx = history
         .iter()
         .position(|entry| same_clip_entry_identity(entry, &restored));
@@ -1725,61 +1721,6 @@ pub(super) extern "C" fn clear_clipboard_all(_self: *mut c_void, _cmd: Sel, _sen
     callback_guard::void("clear_clipboard_all", || {
         clear_clipboard_history_scope(true);
     });
-}
-
-/// The panel-level pin: toggle the whole-panel state and reflect it on the button.
-///
-/// Pinning captures the panel's CURRENT height and freezes it there (design decision E), which is
-/// why the height comes from the live panel rect rather than from the geometry constants. The pin
-/// does not move, resize or re-front the panel, and it never touches the entries.
-pub(super) extern "C" fn toggle_panel_pin(_self: *mut c_void, _cmd: Sel, _sender: *mut c_void) {
-    callback_guard::void("toggle_panel_pin", || unsafe {
-        if super::is_pinned() {
-            // Decision C: unpinning only flips the state. The panel stays visible and the next
-            // outside click dismisses it. The window properties are NOT restored here: doing so on a
-            // panel that is still meant to be on screen can move it off the current Space or make it
-            // vanish, which is exactly the cross-Space case the design must survive. The restore is
-            // deferred to the actual hide (see `apply_pin_window_properties_on_hide`).
-            super::unpin();
-        } else {
-            let height = match *super::PICKER_WINDOW.lock().unwrap() {
-                Some(window) => crate::glass::panel_frame_of(window.0).size.height,
-                None => return,
-            };
-            if !super::pin(height) {
-                return;
-            }
-            // The click monitor is what makes unpinning meaningful (the next outside click closes
-            // the panel), so a pin that cannot arm it is refused outright rather than left in a state
-            // it cannot honour.
-            if !sync_outside_click_monitor() {
-                refuse_pin_unavailable();
-                return;
-            }
-            apply_pin_window_properties();
-        }
-        refresh_pin_button();
-        // The menu item mirrors the pin, so the two surfaces cannot drift apart.
-        crate::menu::refresh_clipboard_pin_item();
-    });
-}
-
-/// Refuse a pin whose click monitor could not be armed. The monitor is what makes unpinning
-/// meaningful -- the next outside click closes the panel -- so a pin that cannot arm it is undone
-/// outright rather than left in a state the panel cannot honour. Shared by the corner button and
-/// the menu-bar action so the two surfaces cannot drift apart in what they undo or say.
-pub(super) unsafe fn refuse_pin_unavailable() {
-    super::forget_pin();
-    refresh_pin_button();
-    crate::menu::refresh_clipboard_pin_item();
-    show_toast(&t("clipboard.toast_pin_unavailable"));
-}
-
-/// Reflect the pin on the corner button.
-pub(super) unsafe fn refresh_pin_button() {
-    if let Some(button) = *super::PICKER_PIN_BUTTON.lock().unwrap() {
-        set_pin_button_style(button.0, super::is_pinned(), false);
-    }
 }
 
 /// Remove the click monitors unconditionally. Used by the hide path, where `picker_is_visible` can
@@ -1836,18 +1777,16 @@ pub(super) unsafe fn apply_pin_window_properties_for_hidden_panel() {
 /// Callers: the pin toggle, menu pin action, and show path. Defaults are restored only after the
 /// panel is actually hidden (see `apply_pin_window_properties_for_hidden_panel`).
 pub(super) unsafe fn apply_pin_window_properties() {
-    let pinned = super::is_pinned();
+    // The picker is a floating panel: keep it from being hidden by AppKit's deactivation path
+    // (the explicit resign/outside-click handlers own dismissal) and leave its collection
+    // behavior at the default. The fixed-panel feature is gone, so no window carries a pin state.
     let windows = [
         *super::PICKER_WINDOW.lock().unwrap(),
         *super::DETAIL_WINDOW.lock().unwrap(),
     ];
     for window in windows.into_iter().flatten() {
         let _: () = msg_send![window.0, setHidesOnDeactivate: false];
-        if pinned {
-            let _: () = msg_send![window.0, setCollectionBehavior: PINNED_COLLECTION_BEHAVIOR];
-        } else {
-            let _: () = msg_send![window.0, setCollectionBehavior: 0usize];
-        }
+        let _: () = msg_send![window.0, setCollectionBehavior: 0usize];
     }
 }
 /// The header's corner close button: the same dismissal as Esc with no query / an outside click.
@@ -1856,13 +1795,7 @@ pub(super) unsafe fn apply_pin_window_properties() {
 /// done with the panel, while every other dismissal only hides it.
 extern "C" fn picker_close(_self: *mut c_void, _cmd: Sel, _sender: *mut c_void) {
     callback_guard::void("picker_close", || {
-        super::forget_pin();
-        unsafe {
-            refresh_pin_button();
-            apply_pin_window_properties();
-            sync_outside_click_monitor();
-        }
-        crate::menu::refresh_clipboard_pin_item();
+        unsafe { sync_outside_click_monitor() };
         hide_picker();
     });
 }
@@ -1922,9 +1855,7 @@ pub(super) extern "C" fn open_clipboard_settings(
         let shown = started.elapsed();
         // A pinned panel stays up and ordered front (decision R1): the gear is a navigation action, not
         // a dismissal, so it must not take the pinned panel away with it.
-        if !super::is_pinned() {
-            hide_picker();
-        }
+        hide_picker();
         let total = started.elapsed();
         // Debug-level, click-path timing, and the number the A2 latency scenario bounds: from the click the
         // event carries to the moment the panel is down and the window is up. Only the WindowServer's own
@@ -2003,6 +1934,44 @@ unsafe fn set_search_clear_button_visible(visible: bool) {
     }
 }
 
+/// The footer's search icon (or Cmd+F): expand or collapse the footer search field in place.
+pub(super) extern "C" fn toggle_picker_search(_self: *mut c_void, _cmd: Sel, _sender: *mut c_void) {
+    callback_guard::void("toggle_picker_search", || {
+        let expand = !crate::clipboard::search_expanded();
+        crate::clipboard::set_search_expanded(expand);
+        unsafe { super::detail::apply_search_visibility() };
+        if expand {
+            unsafe {
+                if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
+                    if let Some(window) = *PICKER_WINDOW.lock().unwrap() {
+                        let _: bool = msg_send![window.0, makeFirstResponder: field.0];
+                    }
+                }
+            }
+        } else {
+            clear_search();
+            unsafe { rebuild_rows() };
+        }
+    });
+}
+
+/// The footer's star: switch between the full history and the favorites-only page.
+pub(super) extern "C" fn toggle_favorites_page(
+    _self: *mut c_void,
+    _cmd: Sel,
+    _sender: *mut c_void,
+) {
+    callback_guard::void("toggle_favorites_page", || {
+        let on = !crate::clipboard::favorites_mode();
+        crate::clipboard::set_favorites_mode(on);
+        set_picker_selection(0);
+        unsafe {
+            rebuild_rows();
+            super::detail::refresh_favorites_button();
+        }
+    });
+}
+
 pub(super) fn clear_search() {
     with_clipboard_ui(|ui| ui.search_query.clear());
     SEARCH_CLEAR_HOVERED.store(false, Ordering::SeqCst);
@@ -2052,23 +2021,24 @@ extern "C" fn search_field_changed(_self: *mut c_void, _cmd: Sel, note: *mut c_v
 /// (scheme A, level one); with no query the picker closes (level two).
 pub(super) extern "C" fn search_field_cancel(_self: *mut c_void, _cmd: Sel) {
     callback_guard::void("search_field_cancel", || {
-        // A live options menu owns the first Escape press regardless of which field has focus.
-        if crate::clipboard::filter_popover_open() {
-            super::detail::dismiss_filter_popover();
-            return;
-        }
-        // Same rule as the list-focus Esc: a pinned panel ignores the key before it can clear a query.
-        if super::is_pinned() {
-            return;
-        }
-        let has_query = with_clipboard_ui(|ui| !ui.search_query.is_empty());
-        if has_query {
+        // Esc while editing: collapse the footer search back to its icon (clearing the query) and
+        // hand the list its keyboard focus back. The picker stays open.
+        if crate::clipboard::search_expanded() {
             clear_search();
-            // Focus stays in the search field: keep "no selection" (no highlight returns).
-            unsafe { rebuild_rows() };
-        } else {
-            hide_picker();
+            crate::clipboard::set_search_expanded(false);
+            unsafe {
+                super::detail::apply_search_visibility();
+                rebuild_rows();
+                if let (Some(container), Some(window)) = (
+                    *PICKER_CONTENT_PARENT.lock().unwrap(),
+                    *PICKER_WINDOW.lock().unwrap(),
+                ) {
+                    let _: bool = msg_send![window.0, makeFirstResponder: container.0];
+                }
+            }
+            return;
         }
+        unsafe { hide_picker() };
     });
 }
 

@@ -707,12 +707,6 @@ extern "C" fn hover_button_entered(_self: *mut AnyObject, _cmd: Sel, _event: *mu
                 set_settings_button_style(b, true);
                 return;
             }
-            if action == sel!(togglePanelPin:) {
-                // The pinned state outranks hover: the wash still shows, but the glyph and ink stay in
-                // the selected form, so hovering cannot make a pinned button read as unpinned.
-                set_pin_button_style(b, super::is_pinned(), true);
-                return;
-            }
             if action == sel!(detailSaveAs:) {
                 set_detail_share_style(b, true);
                 return;
@@ -838,10 +832,6 @@ extern "C" fn hover_button_exited(_self: *mut AnyObject, _cmd: Sel, event: *mut 
                 set_settings_button_style(b, false);
                 return;
             }
-            if action == sel!(togglePanelPin:) {
-                set_pin_button_style(b, super::is_pinned(), false);
-                return;
-            }
             if (action == sel!(showItemDetails:)
                 || action == sel!(deleteEntry:)
                 || action == sel!(togglePin:))
@@ -934,7 +924,6 @@ unsafe fn action_glyph_image(symbol: &'static str) -> *mut AnyObject {
         "layout-sidebar-left-expand" => {
             include_bytes!("../../assets/clipboard-icons/layout-sidebar-left-expand.svg")
         }
-        "map-pin-star" => include_bytes!("../../assets/clipboard-icons/map-pin-star.svg"),
         "trash-x" => include_bytes!("../../assets/clipboard-icons/trash-x.svg"),
         _ => return std::ptr::null_mut(),
     };
@@ -982,9 +971,9 @@ pub(super) unsafe fn make_action_button(
     let _: () = msg_send![b, setTag: tag];
     let _: () = msg_send![b, setTarget: row_target()];
     let _: () = msg_send![b, setAction: action];
-    let symbol = if action == sel!(togglePin:) {
-        Some("map-pin-star")
-    } else if action == sel!(deleteEntry:) {
+    // The favorite action keeps its title glyph (empty/filled star): a template image would
+    // replace the one state distinction the button draws.
+    let symbol = if action == sel!(deleteEntry:) {
         Some("trash-x")
     } else {
         None
@@ -1128,7 +1117,8 @@ pub(super) fn clear_action_applied() -> Option<ClearActionState> {
 }
 
 /// the footer's entry-count label.
-static FOOTER_COUNT: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
+pub(super) static FOOTER_COUNT: MainThreadSlot<Option<ObjPtr>> =
+    unsafe { MainThreadSlot::new(None) };
 
 /// One shortcut legend (keycap + its label), kept so the layout validator can measure what the
 /// footer actually reserved, instead of recomputing it from the constants that built it.
@@ -1190,7 +1180,8 @@ pub(super) fn footer_hint_frames() -> Vec<(f64, f64, f64, f64)> {
 static FOOTER_COUNT_LABEL: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
 
 /// The footer root: rebuilt on locale changes so shortcut legends reflow to their new widths.
-static FOOTER_VIEW: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
+pub(super) static FOOTER_VIEW: MainThreadSlot<Option<ObjPtr>> =
+    unsafe { MainThreadSlot::new(None) };
 
 /// the toast label (the new mockup's .toast).
 pub(super) static TOAST_LABEL: MainThreadSlot<Option<ObjPtr>> =
@@ -1283,7 +1274,15 @@ pub(super) fn refresh_footer_count(total: usize) {
             Some(l) => l.0,
             None => return,
         };
-        let text = t_count("clipboard.footer_count", total);
+        let (count, key) = if crate::clipboard::favorites_mode() {
+            let query = with_clipboard_ui(|ui| ui.search_query.clone());
+            let history = CLIP_HISTORY.lock().unwrap();
+            let visible = crate::clipboard::current_visible_indices(&history, &query).len();
+            (visible, "clipboard.footer_favorites")
+        } else {
+            (total, "clipboard.footer_count")
+        };
+        let text = t_count(key, count);
         let ns = make_nsstring(&text);
         let _: () = msg_send![label, setStringValue: ns];
         CFRelease(ns as *const c_void);
@@ -1345,7 +1344,7 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
     let count_label: *mut AnyObject = msg_send![
         count_label,
         initWithFrame: NSRect::new(
-            NSPoint::new(FOOTER_PAD_X, (FOOTER_H - 14.0) / 2.0),
+            NSPoint::new(FOOTER_PAD_X + 28.0 + 6.0 + 28.0 + 10.0, (FOOTER_H - 14.0) / 2.0),
             NSSize::new(FOOTER_COUNT_W, 14.0)
         )
     ];
@@ -1367,14 +1366,76 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
     *FOOTER_COUNT.lock().unwrap() = Some(ObjPtr::new(count_label));
     *FOOTER_COUNT_LABEL.lock().unwrap() = Some(ObjPtr::new(count_label));
 
+    // The footer's left cluster: search toggle and favorites page star, each a 28pt hit target
+    // inside the 38pt row.
+    let icon_button = |symbol: &str, x: f64, action: Sel, label: &str| -> *mut AnyObject {
+        let button: *mut AnyObject = msg_send![hover_button_class(), alloc];
+        let button: *mut AnyObject = msg_send![
+            button,
+            initWithFrame: NSRect::new(
+                NSPoint::new(x, (FOOTER_H - 28.0) / 2.0),
+                NSSize::new(28.0, 28.0)
+            )
+        ];
+        let _: () = msg_send![button, setBordered: false];
+        let _: () = msg_send![button, setWantsLayer: true];
+        let layer: *mut AnyObject = msg_send![button, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setCornerRadius: 8.0f64];
+        }
+        let name = make_nsstring(symbol);
+        let image: *mut AnyObject = msg_send![
+            class!(NSImage),
+            imageWithSystemSymbolName: name,
+            accessibilityDescription: std::ptr::null::<AnyObject>()
+        ];
+        CFRelease(name as *const c_void);
+        if !image.is_null() {
+            let config: *mut AnyObject = msg_send![
+                class!(NSImageSymbolConfiguration),
+                configurationWithPointSize: crate::theme::FONT_CONTROL,
+                weight: crate::theme::FONT_WEIGHT_REGULAR
+            ];
+            let image: *mut AnyObject = msg_send![image, imageWithSymbolConfiguration: config];
+            let _: () = msg_send![image, setTemplate: true];
+            let _: () = msg_send![button, setImage: image];
+        }
+        let title = make_nsstring("");
+        let _: () = msg_send![button, setTitle: title];
+        CFRelease(title as *const c_void);
+        let _: () = msg_send![button, setTarget: observer()];
+        let _: () = msg_send![button, setAction: action];
+        let _: () = msg_send![button, setContentTintColor: crate::ffi::hex_to_cg_color(clipboard_palette().muted_text)];
+        let ns_label = make_nsstring(&t(label));
+        let _: () = msg_send![button, setAccessibilityLabel: ns_label];
+        CFRelease(ns_label as *const c_void);
+        add_hover_tracking(button);
+        let _: () = msg_send![parent, addSubview: button];
+        release_obj(button);
+        button
+    };
+    let search_button = icon_button(
+        "magnifyingglass",
+        FOOTER_PAD_X,
+        sel!(togglePickerSearch:),
+        "clipboard.search_button",
+    );
+    *crate::clipboard::SEARCH_TOGGLE_BUTTON.lock().unwrap() = Some(ObjPtr::new(search_button));
+    let star_button = icon_button(
+        "star",
+        FOOTER_PAD_X + 28.0 + 6.0,
+        sel!(toggleFavoritesPage:),
+        "clipboard.favorites_button",
+    );
+    *crate::clipboard::FAVORITES_BUTTON.lock().unwrap() = Some(ObjPtr::new(star_button));
+
     // The shortcut legends (kbd keycap + label) are laid out right-to-left on one row.
-    let kbd_keys = ["↵", "⌫", "→", "←", "Tab"];
+    let kbd_keys = ["↵", "⌫", "→", "←"];
     let kbd_labels = [
         t("clipboard.kbd_paste"),
         t("clipboard.kbd_delete"),
         t("clipboard.kbd_detail"),
         t("clipboard.kbd_pin"),
-        t("clipboard.kbd_filter"),
     ];
     let kbd_min_w = 21.0;
     let kbd_h = 19.0;
@@ -1513,6 +1574,8 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
         let _ = i;
     }
     *FOOTER_LEGENDS.lock().unwrap() = legends;
+    super::detail::refresh_favorites_button();
+    super::detail::apply_search_visibility();
     // A locale/text-size refresh replaces the footer by appending the new one, which would put it
     // above the panel's drag surface; re-raise the surface so the footer keeps dragging.
     super::drag::raise_drag_surface(parent);
@@ -1774,10 +1837,6 @@ pub fn refresh_localized_ui() {
             let _: () = msg_send![button.0, setToolTip: tooltip];
             CFRelease(tooltip as *const c_void);
         }
-        // The pin's label states which state the button is in, and the glyph that carries it is
-        // independent of locale, so both are repainted from the live value here.
-        super::notifications::refresh_pin_button();
-        crate::menu::refresh_clipboard_pin_item();
         if let Some(search) = *SEARCH_FIELD.lock().unwrap() {
             let _: () = msg_send![search.0, setNeedsDisplay: true];
         }

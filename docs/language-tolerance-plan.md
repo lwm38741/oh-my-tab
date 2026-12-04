@@ -110,7 +110,6 @@ M1 的边界看行为不看形态：`--smoke-overlay` 会召唤真实浮窗，`-
 | LT1-A09 | A | `clipboard/text_style.rs:1105` | 条数 | CLIP | T4 | FIT | `--smoke-clipboard` |
 | LT1-A10 | A | `clipboard/text_style.rs:1188` | 动作键标签 | CLIP | T4 | FIT | `--smoke-clipboard` |
 | LT1-A11 | A | `clipboard/text_style.rs:1235` | 提示图例 | CLIP | T4 | FIT（§6.1 要求图例可读） | `--smoke-clipboard` |
-| LT1-A12 | A | `keystroke_display/panel.rs:1348` | 按键显示文本 | KEY | T4 | FIT？**语义角色待定**（§7 决策 6） | `--smoke-keystroke-display-panel` |
 | LT1-A13 | A | `onboarding.rs:588`／`:663` | 引导页标签 | ONB | T4 | FIT | `--smoke-onboarding-live-apply` |
 | LT1-A14 | A | `settings/tooltip.rs:353` | tooltip 文本 | SET-TT | T4 | 截断即出口失效，需改为容纳 | `--smoke-settings-layout`（需先能触发） |
 | LT1-A15 | A | `overlay.rs:1356`（截断调用 `:1396`） | 空状态文案 `overlay.no_windows` | SW-footer | T4 | FIT（本地化文案，不是用户数据） | `--smoke-overlay` |

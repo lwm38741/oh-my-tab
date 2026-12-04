@@ -302,17 +302,6 @@ fn restored_config_for_page(old: &Config, page: SettingsPageId) -> Config {
         SettingsPageId::Clipboard => {
             cfg.clipboard = d.clipboard;
         }
-        SettingsPageId::KeyBindings => {
-            // One page, one section: restoring it puts the factory bindings and both group
-            // switches back, which is also what drops every binding the user added.
-            cfg.key_bindings = d.key_bindings;
-        }
-        SettingsPageId::KeystrokeDisplay => {
-            cfg.keystroke_display = d.keystroke_display;
-        }
-        SettingsPageId::FinderMenu => {
-            cfg.finder_menu = d.finder_menu;
-        }
         SettingsPageId::About => {
             cfg.updates = d.updates;
         }
@@ -340,8 +329,6 @@ mod tests {
         cfg.clipboard.max_entries = 7;
         cfg.mouse.enabled = true;
         cfg.mouse.profiles[0].line_count = Some(9);
-        cfg.key_bindings.enabled = true;
-        cfg.keystroke_display.max_extent_percent = 80;
         cfg.updates.automatically_check = false;
         cfg
     }
@@ -386,9 +373,6 @@ mod tests {
                 prof.button_mappings_enabled = dp.button_mappings_enabled;
             }
             SettingsPageId::Clipboard => expected.clipboard = d.clipboard,
-            SettingsPageId::KeyBindings => expected.key_bindings = d.key_bindings,
-            SettingsPageId::KeystrokeDisplay => expected.keystroke_display = d.keystroke_display,
-            SettingsPageId::FinderMenu => expected.finder_menu = d.finder_menu,
             SettingsPageId::About => expected.updates = d.updates,
         }
         expected
@@ -401,8 +385,6 @@ mod tests {
             SettingsPageId::Switcher,
             SettingsPageId::Mouse,
             SettingsPageId::Clipboard,
-            SettingsPageId::KeyBindings,
-            SettingsPageId::KeystrokeDisplay,
             SettingsPageId::About,
         ];
         for page in pages {

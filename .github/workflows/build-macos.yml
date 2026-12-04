@@ -1,0 +1,47 @@
+name: build-macos
+
+on:
+  push:
+    branches: ["custom-v0.3.1"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Package
+        env:
+          ALLOW_ADHOC_SIGNING: "1"
+        run: ./scripts/bundle.sh
+
+      - name: Verify package
+        run: |
+          test -f dist/Oh-My-Tab.zip
+          rm -rf /tmp/omt-ci-app
+          mkdir -p /tmp/omt-ci-app
+          ditto -x -k dist/Oh-My-Tab.zip /tmp/omt-ci-app
+          APP="$(find /tmp/omt-ci-app -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$APP"
+          file "$APP/Contents/MacOS/oh-my-tab"
+          lipo -info "$APP/Contents/MacOS/oh-my-tab"
+          test ! -d "$APP/Contents/PlugIns" || ! find "$APP/Contents/PlugIns" -name '*.appex' | grep -q .
+          echo "APP=$APP"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Oh-My-Tab-macos-arm64
+          path: dist/Oh-My-Tab.zip
+          if-no-files-found: error

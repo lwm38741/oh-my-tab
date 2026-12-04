@@ -77,7 +77,7 @@ pub(super) fn capture_external_target() {
 /// Track an external app activation while the picker is pinned and visible. Unlike the window's
 /// resign-key notification, this observes every switch after the panel has already become non-key.
 pub(crate) fn note_external_app_activated(pid: i32, activation_policy: i64) {
-    if !is_pinned() || !picker_is_visible() {
+    if !picker_is_visible() {
         return;
     }
     let mut target = LAST_EXTERNAL_TARGET_PID.lock().unwrap();

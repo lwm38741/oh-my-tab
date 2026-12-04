@@ -10,14 +10,11 @@ mod e2e_state;
 mod event_monitor;
 mod event_tap;
 mod ffi;
-mod finder_menu;
 mod glass;
 mod hash;
 mod i18n;
 mod icon_cache;
 mod input_monitor;
-mod key_bindings;
-mod keystroke_display;
 mod language_tolerance;
 mod logger;
 mod mem;
@@ -28,7 +25,6 @@ mod overlay;
 mod panel_actions;
 mod performance;
 mod pointer_locator;
-mod quick_actions;
 mod restart;
 mod runtime_config;
 mod scroll_indicator_math;
@@ -275,8 +271,6 @@ struct PendingGlobalInput {
     tab_steps: VecDeque<bool>,
     release_pending: bool,
     clipboard_pending: bool,
-    keystroke_display_pending: bool,
-    other: VecDeque<GlobalEvent>,
 }
 
 impl PendingGlobalInput {
@@ -298,16 +292,6 @@ impl PendingGlobalInput {
             GlobalEvent::ClipboardToggled => {
                 self.clipboard_pending = true;
             }
-            GlobalEvent::KeystrokeDisplayWake => {
-                self.keystroke_display_pending = true;
-            }
-            GlobalEvent::BindingAction { .. } => {
-                if self.other.len() >= GLOBAL_INPUT_CAPACITY {
-                    self.other.pop_front();
-                    log_debug!("[kbd] dropped oldest auxiliary input (queue full)");
-                }
-                self.other.push_back(event);
-            }
         }
     }
 }
@@ -324,8 +308,6 @@ pub(crate) fn enqueue_global_event(event: GlobalEvent) {
             tab_steps: VecDeque::new(),
             release_pending: false,
             clipboard_pending: false,
-            keystroke_display_pending: false,
-            other: VecDeque::new(),
         })
     });
     pending.lock().unwrap().push(event);
@@ -452,24 +434,15 @@ fn on_global_input_drain_inner() {
     let Some(pending) = PENDING_GLOBAL_INPUT.get() else {
         return;
     };
-    let (tab_steps, clipboard_pending, keystroke_display_pending, other, release_pending) = {
+    let (tab_steps, clipboard_pending, release_pending) = {
         let mut state = pending.lock().unwrap();
         let tab_steps = std::mem::take(&mut state.tab_steps);
         let clipboard_pending = state.clipboard_pending;
         state.clipboard_pending = false;
-        let keystroke_display_pending = state.keystroke_display_pending;
-        state.keystroke_display_pending = false;
-        let other = std::mem::take(&mut state.other);
         let release_pending = state.release_pending;
         state.release_pending = false;
         GLOBAL_INPUT_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::Release);
-        (
-            tab_steps,
-            clipboard_pending,
-            keystroke_display_pending,
-            other,
-            release_pending,
-        )
+        (tab_steps, clipboard_pending, release_pending)
     };
 
     for backward in tab_steps {
@@ -494,23 +467,6 @@ fn on_global_input_drain_inner() {
             std::ptr::null_mut(),
         );
     }
-    if keystroke_display_pending {
-        keystroke_display::wake();
-    }
-    for event in other {
-        match event {
-            // Every binding action -- window control, display moves, quick actions and the system
-            // and feature actions -- runs through this one main-thread entry.
-            GlobalEvent::BindingAction { action, trigger } => {
-                key_bindings::execute_authorized(action, trigger)
-            }
-            GlobalEvent::CmdTabPressed
-            | GlobalEvent::CmdShiftTabPressed
-            | GlobalEvent::CmdReleased
-            | GlobalEvent::ClipboardToggled
-            | GlobalEvent::KeystrokeDisplayWake => {}
-        }
-    }
     if release_pending {
         on_cmd_released(
             std::ptr::null_mut(),
@@ -521,11 +477,7 @@ fn on_global_input_drain_inner() {
 
     let has_pending = {
         let state = pending.lock().unwrap();
-        !state.tab_steps.is_empty()
-            || state.clipboard_pending
-            || state.keystroke_display_pending
-            || !state.other.is_empty()
-            || state.release_pending
+        !state.tab_steps.is_empty() || state.clipboard_pending || state.release_pending
     };
     if !has_pending {
         return;
@@ -549,25 +501,19 @@ extern "C" fn on_active_space_changed(_self: *mut c_void, _cmd: Sel, _notificati
     });
 }
 
-/// This app became active. Published for the binding engine's tap thread, which has to decide whether
-/// a window action's chord belongs to a focused control here rather than to a window (see
-/// `key_bindings::publish_self_frontmost`).
+/// This app became active. Kept as a registered callback so the application delegate's selector
+/// contract stays intact now that the removed binding engine no longer needs the flag.
 extern "C" fn on_self_became_active(_self: *mut c_void, _cmd: Sel, _notification: *mut c_void) {
-    callback_guard::void("on_self_became_active", || {
-        key_bindings::publish_self_frontmost(true);
-    });
+    callback_guard::void("on_self_became_active", || {});
 }
 
-/// This app resigned active: the frontmost app is someone else again.
+/// This app resigned active.
 extern "C" fn on_self_resigned_active(_self: *mut c_void, _cmd: Sel, _notification: *mut c_void) {
-    callback_guard::void("on_self_resigned_active", || {
-        key_bindings::publish_self_frontmost(false);
-    });
+    callback_guard::void("on_self_resigned_active", || {});
 }
 
 fn on_app_activated_inner(notification: *mut c_void) {
     settings::refresh_permission_ui_if_visible();
-    settings::refresh_finder_menu_status_if_visible();
     unsafe {
         let user_info: *mut AnyObject = msg_send![notification as *mut AnyObject, userInfo];
         if user_info.is_null() {
@@ -957,15 +903,12 @@ pub(crate) fn orderly_exit_duties() {
     if let Err(e) = crate::config::flush_config_sync() {
         crate::log_info!("Config flush before quit failed: {}", e);
     }
-    // An install-on-quit update keeps the extension state the user leaves behind; refresh the
-    // restore transaction while the app is still here to read it.
-    crate::finder_menu::recovery::refresh_before_quit();
-    // Stop the Finder extension bridge before the process goes away, so the appex is not left
-    // waiting on a host instance that no longer exists.
-    crate::finder_menu::shutdown();
     // Restore pointer acceleration settings (otherwise the mouse stays linear until the user
     // resets it manually). Idempotent: restoring an already-restored system value is a no-op.
-    crate::mouse::pointer::restore();
+    // The device lane's write path and this restore share one lock: the lane is the other writer of
+    // those properties, and an apply admitted before the shutdown flag flipped must not land after
+    // the restore. The helper holds the lock across `restore()`.
+    crate::mouse::device::restore_pointer_settings_on_quit();
     // `clear_on_quit` clears the history file and the cached images on an orderly exit. The purge
     // is a verified transaction and takes the writer's I/O lock, so a snapshot prepared before it
     // cannot land afterwards.
@@ -1142,7 +1085,6 @@ extern "C" fn on_keyboard_layout_changed(_self: *mut c_void, _cmd: Sel, _arg: *m
                 return;
             }
         }
-        keystroke_display::mapping::refresh_layout_cache();
     });
 }
 
@@ -1188,7 +1130,6 @@ pub(crate) fn apply_system_appearance_refresh() {
     settings::refresh_system_appearance();
     unsafe {
         clipboard::apply_theme();
-        keystroke_display::apply_glass_properties();
     }
     overlay::apply_theme();
 }
@@ -1241,11 +1182,14 @@ fn on_devices_changed_inner(_self: *mut c_void) {
             return;
         }
     }
-    crate::settings::refresh_device_popup_if_open();
+    // One snapshot for the whole refresh: the popup, the selection calibration and the controls the
+    // fill writes must describe the same device set, or the page shows A's values under B's name.
+    let snapshot = crate::mouse::device::snapshot();
+    crate::settings::refresh_device_popup_if_open(&snapshot);
     // A plug/unplug can change which device is selected, so the mappings on screen are stale too. The popup
     // refresh above marks the page dirty; this fills it (no-op unless the mouse page is the one in use and
     // the page really is stale).
-    crate::settings::materialize_mouse_page_if_visible();
+    crate::settings::materialize_mouse_page_if_visible(&snapshot);
 }
 
 /// Build the settings window during the first idle moment after launch, so the first real open -- the
@@ -2143,12 +2087,6 @@ fn menu_target_class() -> StaticClass {
             );
             class_addMethod(
                 cls,
-                sel!(handlePinClipboard:),
-                crate::menu::handle_pin_clipboard as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
                 sel!(handleReloadConfig:),
                 handle_reload_config as *mut c_void,
                 types.as_ptr(),
@@ -2220,14 +2158,6 @@ fn menu_target_class() -> StaticClass {
                 cls,
                 sel!(handleOpenOnboarding:),
                 onboarding::on_open_from_settings as *mut c_void,
-                types.as_ptr(),
-            );
-            // The Finder-menu settings page opens System Settings' extension pane (the extension is
-            // enabled there, not by this app).
-            class_addMethod(
-                cls,
-                sel!(handleOpenFinderExtensionManagement:),
-                crate::settings::handle_open_finder_extension_management as *mut c_void,
                 types.as_ptr(),
             );
             class_addMethod(
@@ -2342,73 +2272,6 @@ fn menu_target_class() -> StaticClass {
                 cls,
                 sel!(handleClipboardShortcutRecord:),
                 settings::handle_clipboard_shortcut_record as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleKeyBindingsToggle:),
-                handle_key_bindings_toggle as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingToggle:),
-                bindings::handle_binding_toggle as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingEdit:),
-                bindings::handle_binding_edit as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingDelete:),
-                bindings::handle_binding_delete as *mut c_void,
-                types.as_ptr(),
-            );
-            // The footer's single "Add binding" button.
-            class_addMethod(
-                cls,
-                sel!(handleBindingAdd:),
-                bindings::handle_binding_add as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingPanelAction:),
-                bindings::handle_panel_action_changed as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingPanelRecord:),
-                bindings::handle_panel_record as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingPanelConfirm:),
-                bindings::handle_panel_confirm as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingPanelCancel:),
-                bindings::handle_panel_cancel as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingConfirm:),
-                bindings::handle_binding_confirm as *mut c_void,
-                types.as_ptr(),
-            );
-            class_addMethod(
-                cls,
-                sel!(handleBindingCancel:),
-                bindings::handle_binding_cancel as *mut c_void,
                 types.as_ptr(),
             );
             class_addMethod(
@@ -2694,8 +2557,6 @@ fn setup_status_bar() {
 
         // Clipboard pin item: sits with the service toggles it relates to, but carries its own
         // state (the pin is in-process, not persisted configuration).
-        let pin_item = build_clipboard_pin_item(menu, menu_target);
-        with_menu_ui(|ui| ui.clipboard_pin = Some(pin_item));
 
         // Clipboard pause/resume item: a persisted switch, but its two states read differently
         // ("pause recording" / "resume recording"), so it swaps its title instead of a checkmark.
@@ -3063,7 +2924,8 @@ fn application_reopen_smoke() -> bool {
         // The plug/unplug entry (what `on_devices_changed_inner` calls) must stale the page the same way.
         CONFIG.write().unwrap().mouse.enabled = previous_enabled;
         settings::show_settings_page(settings::SETTINGS_CLIPBOARD_PAGE_INDEX);
-        settings::refresh_device_popup_if_open();
+        let snapshot = crate::mouse::device::snapshot();
+        settings::refresh_device_popup_if_open(&snapshot);
         settings::show_settings_page(settings::SETTINGS_MOUSE_PAGE_INDEX);
         let after_device_change = settings::e2e_mouse_enabled_state();
         if after_device_change != isize::from(previous_enabled) {
@@ -3141,6 +3003,7 @@ pub fn run() {
             || arg == "--smoke-space-state-matrix"
             || arg == "--smoke-panel-keys"
             || arg == "--smoke-main-thread-slot"
+            || arg == "--smoke-offscreen-capture"
     });
     let _instance_guard = if is_gui_smoke_process {
         None
@@ -3200,6 +3063,14 @@ pub fn run() {
         );
     }
     log_launch_identity();
+
+    // Smoke-test entry (--smoke-offscreen-capture): create a marked window that hangs past the
+    // display edge and capture it through the production path. The window is AppKit main-thread
+    // work, so the #[ignore] runner in thumbnail.rs drives it as an app child.
+    if crate::dev_flags::present("smoke-offscreen-capture") {
+        let passed = thumbnail::smoke_offscreen_capture();
+        std::process::exit(if passed { 0 } else { 1 });
+    }
 
     // 2. Register custom ObjC classes
     overlay::register_card_class();
@@ -3272,20 +3143,7 @@ pub fn run() {
     // framework. Release/dev bundles that contain Contents/Frameworks/Sparkle.framework get the
     // standard updater UI and automatic checks; the About page reports a clear setup hint when
     // the framework is not present yet.
-    // The smoke boundary must exist before Sparkle can deliver update callbacks into the recovery
-    // writers; kick() then decides from the same flag.
-    finder_menu::recovery::prepare(is_smoke_process);
     updater::initialize(CONFIG.read().unwrap().updates.automatically_check);
-
-    // One-shot: when the update that just replaced this app scheduled a Finder-extension restore,
-    // decide and run it now. The decision is pure; the system commands run on a worker thread.
-    finder_menu::recovery::kick();
-
-    // 6b. Finder context-menu bridge: listens for extension clicks and publishes the menu model.
-    // Smoke/test processes must not answer real Finder clicks, so they stay out of it.
-    if !is_smoke_process {
-        finder_menu::start();
-    }
 
     // One-shot instrument for the synthetic Dock swipe (`--space-swipe=left|right`): it posts the
     // gesture after the app is up and logs the Space before and after, so the mechanism can be
@@ -3577,14 +3435,6 @@ pub fn run() {
         // notification center, so observe that notification as well.
         let distributed_nc: *mut AnyObject =
             msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
-        let layout_changed = keystroke_display::mapping::layout_changed_notification();
-        let _: () = msg_send![distributed_nc,
-            addObserver: controller,
-            selector: sel!(handleKeyboardLayoutChanged:),
-            name: layout_changed as *mut AnyObject,
-            object: std::ptr::null::<AnyObject>(),
-        ];
-        keystroke_display::mapping::refresh_layout_cache();
         let distributed_theme_name = make_nsstring("AppleInterfaceThemeChangedNotification");
         let _: () = msg_send![distributed_nc,
             addObserver: controller,
@@ -3860,63 +3710,6 @@ pub fn run() {
         }
     }
 
-    // Finder Menu settings page: open the real window, select one page, assert its contract.
-    // Separate from --smoke-settings-layout because that runner currently stops earlier (see
-    // docs/review-backlog.md), so it would never reach a page's own checks.
-    if std::env::args().any(|a| a == "--smoke-finder-menu") {
-        unsafe {
-            let nsapp: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let _: () = msg_send![nsapp, finishLaunching];
-        }
-        {
-            let passed = settings::finder_menu_page_smoke_runner();
-            crate::smoke_verdict::record_for_child(if passed { "PASSED 1" } else { "FAILED" });
-            std::process::exit(if passed { 0 } else { 1 });
-        }
-    }
-
-    if std::env::args().any(|a| a == "--smoke-smooth-scroll-event") {
-        unsafe {
-            if !mouse::smooth::transformer::smoke_event_fields() {
-                eprintln!("[smoke-smooth-scroll-event] synthetic event fields did not round-trip");
-                std::process::exit(1);
-            }
-            log_info!("[smoke-smooth-scroll-event] synthetic event fields passed");
-            exit_smoke_passed();
-        }
-    }
-
-    // Invoke the registered application delegate selector on AppKit's main thread and assert
-    // that custom handling returns NO after presenting the Settings window.
-    if std::env::args().any(|a| a == "--smoke-app-reopen") {
-        unsafe {
-            let nsapp: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let _: () = msg_send![nsapp, finishLaunching];
-            if !application_reopen_smoke() {
-                eprintln!("[smoke-app-reopen] delegate handling or Settings visibility failed");
-                std::process::exit(1);
-            }
-            log_info!("[smoke-app-reopen] delegate returned NO and Settings is visible");
-            exit_smoke_passed();
-        }
-    }
-
-    if std::env::args().any(|a| a == "--smoke-keystroke-display-panel") {
-        unsafe {
-            let nsapp: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let _: () = msg_send![nsapp, finishLaunching];
-            let ok = keystroke_display::smoke_panel_runner();
-            if !ok {
-                eprintln!(
-                    "[smoke-keystroke-display-panel] panel glass, sizing, or grip behavior failed"
-                );
-                std::process::exit(1);
-            }
-            log_info!("[smoke-keystroke-display-panel] glass, sizing, and grip behavior passed");
-            exit_smoke_passed();
-        }
-    }
-
     // Settings state-sync smoke entry: rebuild settings content once on the real AppKit main
     // thread and verify that the configured values survive the rebuild.
     if std::env::args().any(|a| a == "--smoke-settings-state-sync") {
@@ -4055,11 +3848,6 @@ pub fn run() {
         // unattended). The panel is nonactivating, so this does not steal focus.
         if show_overlay_request() {
             crate::overlay::show_overlay_for_development();
-        }
-        // Development switch: seed a visible key panel so an A2 scenario can click its trailing
-        // settings gear (the panel otherwise only appears from a real keystroke).
-        if crate::dev_flags::present("show-keystroke-display") {
-            crate::keystroke_display::show_for_development();
         }
         // Warm the settings window before the run loop takes over (see `schedule_settings_prewarm`).
         // Smoke processes assert launch-time state and exit through their runner, so they skip it.

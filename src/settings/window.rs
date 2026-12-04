@@ -184,10 +184,6 @@ pub(super) unsafe fn refresh_settings_warning_banner(ui: &SettingsUi) {
 /// An editor that belongs to one page and must not outlive a switch away from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageEditor {
-    /// A key-binding chord recording (and the unconfirmed draft it may have produced).
-    BindingRecording,
-    /// The Key Bindings add panel.
-    BindingPanel,
     /// The Mouse page's mapping edit panel.
     MappingPanel,
 }
@@ -200,10 +196,6 @@ pub(super) enum PageEditor {
 /// what keeps a closed panel from being disturbed.
 pub(super) fn abandoned_page_editors(idx: usize) -> Vec<PageEditor> {
     let mut editors = Vec::new();
-    if idx != SETTINGS_KEY_BINDINGS_PAGE_INDEX {
-        editors.push(PageEditor::BindingRecording);
-        editors.push(PageEditor::BindingPanel);
-    }
     if idx != SETTINGS_MOUSE_PAGE_INDEX {
         editors.push(PageEditor::MappingPanel);
     }
@@ -217,20 +209,6 @@ pub(super) fn abandoned_page_editors(idx: usize) -> Vec<PageEditor> {
 /// not this page's to touch unless it is open.
 fn close_page_editor(editor: PageEditor) -> bool {
     match editor {
-        PageEditor::BindingRecording => {
-            if !mapping::pending_binding_recording() {
-                return false;
-            }
-            mapping::cancel_recording_from_main();
-            true
-        }
-        PageEditor::BindingPanel => {
-            if !bindings::panel_is_open() {
-                return false;
-            }
-            bindings::close_binding_panel();
-            true
-        }
         PageEditor::MappingPanel => {
             if !mapping::mapping_panel_is_open() {
                 return false;
@@ -295,7 +273,8 @@ pub(super) fn select_sidebar(idx: usize) {
     // Landing on the Mouse page has to fill it: the value load skipped it when this open came in on
     // another page. This runs after the closure above, because the materialization re-borrows the settings
     // slot and a nested borrow would be swallowed by the reentrancy guard.
-    crate::settings::materialize_mouse_page_if_visible();
+    let snapshot = crate::mouse::device::snapshot();
+    crate::settings::materialize_mouse_page_if_visible(&snapshot);
     // With a query active the pages are not what the pane shows: the results stand in for them, so
     // the visibility just applied above has to be corrected (and a rebuild's results re-rendered
     // from the current locale). Runs outside the closure for the same reentrancy reason.
@@ -450,32 +429,6 @@ pub(crate) fn refresh_permission_ui_if_visible() {
                         refresh_permission_statuses(ui);
                     }
                 }
-            }
-        }
-    });
-}
-
-/// Refresh the Finder Menu page's extension status when the app regains focus.
-///
-/// The user enables the Finder extension in System Settings, which takes focus away from this app;
-/// coming back is the moment the state can have changed. Without this the row kept saying
-/// "未启用" until the window was rebuilt (measured: enabling the extension left the label stale).
-pub(crate) fn refresh_finder_menu_status_if_visible() {
-    let finder_page = settings_page_index(SettingsPageId::FinderMenu);
-    if SIDEBAR_SELECTED.load(Ordering::SeqCst) != finder_page {
-        return;
-    }
-    with_settings_ui(|ui| {
-        if let Some(ui) = ui.as_ref() {
-            unsafe {
-                let visible: bool = msg_send![ui.window, isVisible];
-                if !visible || ui.finder_menu_status.is_null() {
-                    return;
-                }
-                widgets::set_field(
-                    ui.finder_menu_status,
-                    finder_menu_status_text_now(crate::finder_menu::extension_enabled()),
-                );
             }
         }
     });
@@ -885,13 +838,12 @@ fn show_settings_inner(
 pub(super) fn close_floating_editors() {
     cancel_recording_from_main();
     close_mapping_panel();
-    bindings::close_binding_panel();
 }
 
 pub(super) fn hide_settings() {
-    // The panel size preview belongs to a live drag on this window: closing Settings must take it
-    // down (and restore the panel's window level) even if the drag never produced its mouse-up.
-    dispatch::end_max_extent_preview();
+    // A typed entry limit is a draft: the field's value is applied on end editing, but a hide must
+    // not depend on that notification having fired first. Commit while the control still exists.
+    dispatch::commit_pending_max_entries_edit();
     // Defensive: wrap up any in-progress recording and every floating editor when the window closes.
     // The two panels are separate windows that outlive a `hide`, and each holds a dim layer added to
     // the settings content view -- which is what this function is about to stop owning.
@@ -1729,19 +1681,6 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
             hide_settings();
             return false;
         }
-        // The engine's "is this app frontmost" flag drives a pass-through rule for window actions
-        // (see `key_bindings::engine`). Two halves are assertable here; the third is not, and is
-        // recorded in `docs/review-backlog.md` rather than faked:
-        //   * the controller class really answers both activation selectors (a missing or renamed
-        //     registration would leave the flag permanently false);
-        //   * publishing and reading the flag round-trips.
-        // What a smoke run cannot produce is the notification itself: this process is not the active
-        // application during a smoke run, so AppKit never delivers it. Asserting a value here would
-        // be asserting `false == false` and would pass with the publication deleted.
-        if !bindings::debug_validate_self_frontmost_wiring() {
-            hide_settings();
-            return false;
-        }
         // The select's open surface and focus hand-back are only observable with a real window.
         if !super::select::settings_select_focus_ring_smoke() {
             log_info!("[smoke-settings-layout] select open/close focus smoke failed");
@@ -2366,14 +2305,10 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
         }
         let clipboard_shortcut_layout_ok = with_settings_ui(|ui| {
             let ui = ui.as_ref()?;
-            if ui.clipboard_shortcut.is_null()
-                || ui.clipboard_shortcut_error.is_null()
-                || ui.clipboard_pin_follow.is_null()
-            {
+            if ui.clipboard_shortcut.is_null() || ui.clipboard_shortcut_error.is_null() {
                 return Some(false);
             }
             let button_frame: NSRect = msg_send![ui.clipboard_shortcut, frame];
-            let pin_frame: NSRect = msg_send![ui.clipboard_pin_follow, frame];
             let error_hidden: bool = msg_send![ui.clipboard_shortcut_error, isHidden];
             let button_is_native: bool =
                 msg_send![ui.clipboard_shortcut, isKindOfClass: class!(NSButton)];
@@ -2381,12 +2316,6 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
             let button_label = SettingsRow::label_for(ui.clipboard_shortcut)?;
             let label_frame: NSRect = msg_send![button_label, frame];
             let label_center = label_frame.origin.y + label_frame.size.height / 2.0;
-            let controls_center_gap = ((button_frame.origin.y + button_frame.size.height / 2.0)
-                - (pin_frame.origin.y + pin_frame.size.height / 2.0))
-                .abs();
-            let expected_center_gap =
-                (ui.clipboard_shortcut_row_height + ui.clipboard_pin_follow_row_height) / 2.0
-                    + ui.clipboard_row_gap;
             let default_layout_ok = button_is_native
                 && (button_frame.size.width - ROW_ACTION_BTN_W).abs() <= 0.5
                 && (button_frame.size.height - ROW_ACTION_BTN_H).abs() <= 0.5
@@ -2398,7 +2327,8 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
                     + crate::ffi::text_field_line_height_correction(button_label))
                     .abs()
                     <= 1.0
-                && (controls_center_gap - expected_center_gap).abs() <= 1.0;
+                && ui.clipboard_shortcut_row_height > 0.0
+                && ui.clipboard_row_gap > 0.0;
 
             let current_shortcut = crate::config::CONFIG
                 .read()
@@ -2604,31 +2534,6 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
                 return false;
             }
         }
-        // The binding list's footer is one joined control whose two segments have different
-        // availability (`＋` always while enabled, `−` only with a selection). Driving the production
-        // enable pass and then asserting both flags is what catches a missing per-segment call.
-        select_sidebar(SETTINGS_KEY_BINDINGS_PAGE_INDEX);
-        let _: () = msg_send![window, layoutIfNeeded];
-        // Drive the SAME function the master switch drives, so this checks the production path: a
-        // helper that only inspected the current state would read whatever the last repaint happened
-        // to leave. Both the row actions and the footer button have to follow the switch, so the two
-        // checks run against one enable pass.
-        with_settings_ui(|ui| {
-            if let Some(ui) = ui.as_ref() {
-                bindings::update_binding_controls_enabled(ui);
-            }
-        });
-        if !bindings::debug_validate_row_actions_follow_master_switch() {
-            hide_settings();
-            return false;
-        }
-        if !bindings::debug_validate_footer_button_gating() {
-            hide_settings();
-            return false;
-        }
-        log_info!(
-            "[smoke-settings-layout] row actions and the add button follow the master switch"
-        );
         log_info!("[smoke-settings-layout] all pages passed");
         // Inline update content (release notes) expands the About page's Updates card. The page
         // document must grow with the card, otherwise the bottom of the notes is cut off and cannot
@@ -2961,11 +2866,6 @@ pub(crate) fn settings_state_sync_smoke_runner() -> bool {
         cfg.layout.thumbnails_enabled = true;
         cfg.layout.focused_thumbnail_prewarm = true;
         cfg.layout.show_app_name_in_cards = true;
-        cfg.keystroke_display.enabled = true;
-        cfg.keystroke_display.mode = "commands".into();
-        cfg.keystroke_display.tap_level = "hid".into();
-        cfg.keystroke_display.display_position = "caret".into();
-        cfg.keystroke_display.initial_position = "bottom".into();
         cfg.clipboard.separate_clear_all = true;
         if let Ok(mut current) = CONFIG.write() {
             *current = cfg.clone();
@@ -2973,27 +2873,10 @@ pub(crate) fn settings_state_sync_smoke_runner() -> bool {
 
         show_settings();
         rebuild_settings_content_now();
-        select_sidebar(SETTINGS_KEYSTROKE_DISPLAY_PAGE_INDEX);
+        select_sidebar(SETTINGS_CLIPBOARD_PAGE_INDEX);
 
         let states = with_settings_ui(|ui| {
             let ui = ui.as_ref()?;
-            let keystroke_page_document: *mut AnyObject =
-                msg_send![ui.page_view(SettingsPageId::KeystrokeDisplay), documentView];
-            let controls_on_keystroke_page = [
-                ui.keystroke_display_enabled,
-                ui.keystroke_display_mode,
-                ui.keystroke_display_tap_level,
-                ui.keystroke_display_position,
-                ui.keystroke_display_initial_position,
-            ]
-            .into_iter()
-            .all(|control| {
-                if control.is_null() {
-                    return false;
-                }
-                let parent: *mut AnyObject = msg_send![control, superview];
-                parent == keystroke_page_document
-            });
             // The window-related controls are grouped: Rust implements PartialEq/Debug for tuples
             // only up to 12 elements, and the flat form reached 16.
             let windows_controls = (
@@ -3010,35 +2893,10 @@ pub(crate) fn settings_state_sync_smoke_runner() -> bool {
                 msg_send![ui.thumbnails_enabled, indexOfSelectedItem],
                 msg_send![ui.focused_thumbnail_prewarm, state],
                 msg_send![ui.show_app_name_in_cards, state],
-                msg_send![ui.keystroke_display_enabled, state],
-                msg_send![ui.keystroke_display_mode, indexOfSelectedItem],
-                msg_send![ui.keystroke_display_tap_level, indexOfSelectedItem],
-                msg_send![ui.keystroke_display_position, indexOfSelectedItem],
-                msg_send![ui.keystroke_display_initial_position, indexOfSelectedItem],
-                controls_on_keystroke_page,
             ))
         });
 
-        let mut refreshed_cfg = cfg;
-        refreshed_cfg.keystroke_display.enabled = false;
-        refreshed_cfg.keystroke_display.mode = "shortcuts".into();
-        refreshed_cfg.keystroke_display.tap_level = "session".into();
-        refreshed_cfg.keystroke_display.display_position = "main".into();
-        refreshed_cfg.keystroke_display.initial_position = "left".into();
-        if let Ok(mut current) = CONFIG.write() {
-            *current = refreshed_cfg.clone();
-        }
-        refresh_switcher_keystroke_and_mouse_controls_from_config();
-        let refreshed = with_settings_ui(|ui| {
-            let ui = ui.as_ref()?;
-            Some((
-                msg_send![ui.keystroke_display_enabled, state],
-                msg_send![ui.keystroke_display_mode, indexOfSelectedItem],
-                msg_send![ui.keystroke_display_tap_level, indexOfSelectedItem],
-                msg_send![ui.keystroke_display_position, indexOfSelectedItem],
-                msg_send![ui.keystroke_display_initial_position, indexOfSelectedItem],
-            ))
-        });
+        let refreshed_cfg = cfg;
         // The "separate clear all" switch must follow a config reload in both directions while
         // the window stays open: the reload path in apply_config_change re-reads the switch
         // (the picker header relayout rides the same flag), so an open window never shows a
@@ -3067,29 +2925,17 @@ pub(crate) fn settings_state_sync_smoke_runner() -> bool {
                 1isize,
                 1isize,
                 1isize,
-                1isize,
-                2isize,
-                1isize,
-                1isize,
-                1isize,
-                true,
             ));
-        let refreshed_matches = refreshed == Some((0isize, 1isize, 0isize, 0isize, 2isize));
         let switch_follows_reload = switch_off == Some(0) && switch_on == Some(1);
         if !rebuilt_matches {
             log_info!("[smoke-settings-state-sync] rebuilt control state mismatch: {states:?}");
-        }
-        if !refreshed_matches {
-            log_info!(
-                "[smoke-settings-state-sync] refreshed control state mismatch: {refreshed:?}"
-            );
         }
         if !switch_follows_reload {
             log_info!(
                 "[smoke-settings-state-sync] separate-clear-all switch mismatch: off={switch_off:?} on={switch_on:?}"
             );
         }
-        rebuilt_matches && refreshed_matches && switch_follows_reload
+        rebuilt_matches && switch_follows_reload
     }
 }
 
@@ -3948,13 +3794,6 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
             windows_enabled: std::ptr::null_mut(),
             overlay_position: std::ptr::null_mut(),
             activation_mode: std::ptr::null_mut(),
-            keystroke_display_enabled: std::ptr::null_mut(),
-            keystroke_display_mode: std::ptr::null_mut(),
-            keystroke_display_tap_level: std::ptr::null_mut(),
-            keystroke_display_position: std::ptr::null_mut(),
-            keystroke_display_initial_position: std::ptr::null_mut(),
-            keystroke_display_max_extent: std::ptr::null_mut(),
-            keystroke_display_max_extent_value: std::ptr::null_mut(),
             log_level: std::ptr::null_mut(),
             launch_at_login: std::ptr::null_mut(),
             hide_menu_bar_icon: std::ptr::null_mut(),
@@ -3989,16 +3828,7 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
             clipboard_shortcut: std::ptr::null_mut(),
             clipboard_shortcut_error: std::ptr::null_mut(),
             clipboard_shortcut_row_height: 0.0,
-            clipboard_pin_follow_row_height: 0.0,
             clipboard_row_gap: 0.0,
-            key_bindings_enabled: std::ptr::null_mut(),
-            key_bindings_doc: std::ptr::null_mut(),
-            key_bindings_empty: std::ptr::null_mut(),
-            key_bindings_footer: std::ptr::null_mut(),
-            key_bindings_footer_button: std::ptr::null_mut(),
-            key_bindings_row: 0,
-            key_binding_rows: Vec::new(),
-            key_binding_items_rendered: Vec::new(),
             clipboard_clear_on_quit: std::ptr::null_mut(),
             clipboard_separate_clear_all: std::ptr::null_mut(),
             clipboard_move_used_to_top: std::ptr::null_mut(),
@@ -4008,7 +3838,6 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
             clipboard_auto_expire_days: std::ptr::null_mut(),
             clipboard_auto_expire_days_value_label: std::ptr::null_mut(),
             clipboard_show_source_app: std::ptr::null_mut(),
-            clipboard_pin_follow: std::ptr::null_mut(),
             clipboard_picker_placement: std::ptr::null_mut(),
             clipboard_paused: std::ptr::null_mut(),
             clipboard_excluded_remove: Vec::new(),
@@ -4032,12 +3861,6 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
             update_card: std::ptr::null_mut(),
             update_divider: std::ptr::null_mut(),
             update_card_expanded: false,
-            finder_menu_status: std::ptr::null_mut(),
-            finder_menu_enabled: std::ptr::null_mut(),
-            finder_menu_layout: std::ptr::null_mut(),
-            finder_menu_new_file_switches: Vec::new(),
-            finder_menu_terminal_switches: Vec::new(),
-            finder_menu_copy_path: std::ptr::null_mut(),
         };
 
         // The sidebar and detail pane meet directly at the original sidebar boundary; their
@@ -4106,11 +3929,6 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
         // (the bindings module hands the list's height to the page canvas), plus the add row. The
         // provisional height only has to be generous enough for the build pass; the rows reflow
         // themselves afterwards.
-        let key_bindings_doc_h = 1500.0;
-        let keystroke_display_doc_h = 650.0;
-        // The Finder Menu page: five cards (status + master, layout, file types, terminals, copy
-        // path), so its provisional height is generous before the first re-flow settles it.
-        let finder_menu_doc_h = 1180.0;
         let about_doc_h = 1300.0;
 
         // One page per identity, in `SETTINGS_PAGES` order. The provisional height is looked up by
@@ -4121,9 +3939,6 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
             SettingsPageId::Switcher => switcher_doc_h,
             SettingsPageId::Mouse => mouse_doc_h,
             SettingsPageId::Clipboard => clipboard_doc_h,
-            SettingsPageId::KeyBindings => key_bindings_doc_h,
-            SettingsPageId::KeystrokeDisplay => keystroke_display_doc_h,
-            SettingsPageId::FinderMenu => finder_menu_doc_h,
             SettingsPageId::About => about_doc_h,
         };
         let mut page_roots = [std::ptr::null_mut::<AnyObject>(); SETTINGS_PAGE_COUNT];
@@ -4150,9 +3965,6 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
         let switcher_view = page_view(SettingsPageId::Switcher);
         let mouse_view = page_view(SettingsPageId::Mouse);
         let clipboard_view = page_view(SettingsPageId::Clipboard);
-        let key_bindings_view = page_view(SettingsPageId::KeyBindings);
-        let keystroke_display_view = page_view(SettingsPageId::KeystrokeDisplay);
-        let finder_menu_view = page_view(SettingsPageId::FinderMenu);
         let about_view = page_view(SettingsPageId::About);
         // Every row the builders draw is recorded for the sidebar search, in one index per build:
         // a locale or theme rebuild re-records the whole index from the strings it draws again.
@@ -4183,30 +3995,6 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
                 &page_context,
                 clipboard_view,
                 clipboard_doc_h,
-                &mut ui,
-            );
-
-        page_bottoms[settings_page_index(SettingsPageId::KeyBindings)] =
-            page_builder::build_key_bindings_page(
-                &page_context,
-                key_bindings_view,
-                key_bindings_doc_h,
-                &mut ui,
-            );
-
-        page_bottoms[settings_page_index(SettingsPageId::KeystrokeDisplay)] =
-            page_builder::build_keystroke_display_page(
-                &page_context,
-                keystroke_display_view,
-                keystroke_display_doc_h,
-                &mut ui,
-            );
-
-        page_bottoms[settings_page_index(SettingsPageId::FinderMenu)] =
-            page_builder::build_finder_menu_page(
-                &page_context,
-                finder_menu_view,
-                finder_menu_doc_h,
                 &mut ui,
             );
 
@@ -4366,7 +4154,7 @@ pub(crate) fn invalidate_settings_window() {
 mod tests {
     use super::{
         abandoned_page_editors, settings_page_frame, warning_for_page, PageEditor, PageWarning,
-        SETTINGS_CLIPBOARD_PAGE_INDEX, SETTINGS_KEY_BINDINGS_PAGE_INDEX, SETTINGS_MOUSE_PAGE_INDEX,
+        SETTINGS_CLIPBOARD_PAGE_INDEX, SETTINGS_MOUSE_PAGE_INDEX,
     };
 
     /// The scroll position restored after a list edit is a DISTANCE FROM THE TOP: the settings
@@ -4420,38 +4208,19 @@ mod tests {
         assert_eq!(settings_page_frame(0.0, 100.0, 40.0, 30.0).size.height, 1.0);
     }
 
-    /// Switching away from a page has to wrap up that page's own editors, and only those: leaving
-    /// the Key Bindings page closes its recording and its add panel but leaves the Mouse page's
-    /// mapping panel alone, and vice versa. Getting this wrong is how a floating panel outlives the
-    /// page it belongs to.
+    /// Switching away from a page has to wrap up that page's own editor, and only that: the Mouse
+    /// page keeps its mapping panel while it is the current page, and every other page abandons it.
+    /// Getting this wrong is how a floating panel outlives the page it belongs to.
     #[test]
     fn leaving_a_page_abandons_exactly_that_pages_editors() {
-        let bindings = abandoned_page_editors(SETTINGS_KEY_BINDINGS_PAGE_INDEX);
-        assert!(
-            !bindings.contains(&PageEditor::BindingRecording)
-                && !bindings.contains(&PageEditor::BindingPanel),
-            "staying on the Key Bindings page must not close its own editors: {bindings:?}"
-        );
-        assert!(bindings.contains(&PageEditor::MappingPanel));
-
         let mouse = abandoned_page_editors(SETTINGS_MOUSE_PAGE_INDEX);
-        assert!(mouse.contains(&PageEditor::BindingRecording));
-        assert!(mouse.contains(&PageEditor::BindingPanel));
         assert!(
             !mouse.contains(&PageEditor::MappingPanel),
             "staying on the Mouse page must not close its own panel: {mouse:?}"
         );
 
-        // Any other page abandons every editor.
         let other = abandoned_page_editors(0);
-        assert_eq!(
-            other,
-            vec![
-                PageEditor::BindingRecording,
-                PageEditor::BindingPanel,
-                PageEditor::MappingPanel
-            ]
-        );
+        assert_eq!(other, vec![PageEditor::MappingPanel]);
     }
 
     /// The permission warning outranks the storage one on General, and a page that has nothing to
