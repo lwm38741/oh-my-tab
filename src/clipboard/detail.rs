@@ -1113,9 +1113,12 @@ pub(super) unsafe fn refresh_favorites_button() {
         let _: () = msg_send![button.0, setImage: image];
     }
     let color = if on {
-        crate::ffi::hex_to_cg_color(super::picker_accent(clipboard_palette()))
+        crate::ffi::hex_to_ns_color(super::picker_accent(clipboard_palette()))
     } else {
-        crate::ffi::hex_to_cg_color(clipboard_palette().muted_text)
+        crate::glass::panel_ink(
+            clipboard_palette().muted_text,
+            crate::glass::PanelInk::Muted,
+        )
     };
     let _: () = msg_send![button.0, setContentTintColor: color];
 }

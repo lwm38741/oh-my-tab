@@ -1371,7 +1371,13 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
         CFRelease(title as *const c_void);
         let _: () = msg_send![button, setTarget: observer()];
         let _: () = msg_send![button, setAction: action];
-        let _: () = msg_send![button, setContentTintColor: crate::ffi::hex_to_cg_color(clipboard_palette().muted_text)];
+        let _: () = msg_send![
+            button,
+            setContentTintColor: crate::glass::panel_ink(
+                clipboard_palette().muted_text,
+                crate::glass::PanelInk::Muted,
+            )
+        ];
         let ns_label = make_nsstring(&t(label));
         let _: () = msg_send![button, setAccessibilityLabel: ns_label];
         CFRelease(ns_label as *const c_void);
