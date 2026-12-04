@@ -1234,9 +1234,7 @@ pub(super) fn refresh_footer_count(total: usize) {
             None => return,
         };
         let (count, key) = if crate::clipboard::favorites_mode() {
-            let query = with_clipboard_ui(|ui| ui.search_query.clone());
-            let history = CLIP_HISTORY.lock().unwrap();
-            let visible = crate::clipboard::current_visible_indices(&history, &query).len();
+            let visible = with_clipboard_ui(|ui| ui.filtered.len());
             (visible, "clipboard.footer_favorites")
         } else {
             (total, "clipboard.footer_count")
