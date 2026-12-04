@@ -1096,8 +1096,7 @@ pub(super) unsafe fn refresh_favorites_button() {
     let _: () = msg_send![button.0, setContentTintColor: color];
 }
 
-/// Build the footer's expandable search field once. It sits over the footer's left area, hidden
-/// until the search icon or Cmd+F opens it; the star button keeps its place on the right.
+/// Build the permanent search field and restore its query after a toolbar rebuild.
 pub(super) unsafe fn build_picker_search_field() {
     extern "C" fn search_cancel_shim(_self: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
         callback_guard::void("search_cancel_shim", || {
@@ -1131,10 +1130,10 @@ pub(super) unsafe fn build_picker_search_field() {
         )
     })
     .0 as *mut AnyObject;
-    let Some(footer) = *FOOTER_VIEW.lock().unwrap() else {
+    let Some(toolbar) = *PICKER_TOOLBAR.lock().unwrap() else {
         return;
     };
-    let bounds: NSRect = msg_send![footer.0, bounds];
+    let bounds: NSRect = msg_send![toolbar.0, bounds];
     let w = bounds.size.width;
     let search_h = 28.0;
     let width = super::text_style::footer_search_field_width(w);
@@ -1148,7 +1147,9 @@ pub(super) unsafe fn build_picker_search_field() {
     ];
     let _: () = msg_send![field, setEditable: true];
     let _: () = msg_send![field, setSelectable: true];
-    let _: () = msg_send![field, setBezeled: false];
+    // Without the bezel, AppKit's field editor fills the entire search field when focused,
+    // placing the placeholder and typed text over the magnifier and clear button.
+    let _: () = msg_send![field, setBezeled: true];
     let _: () = msg_send![field, setDrawsBackground: true];
     let _: () = msg_send![field, setWantsLayer: true];
     let flayer: *mut AnyObject = msg_send![field, layer];
@@ -1162,9 +1163,13 @@ pub(super) unsafe fn build_picker_search_field() {
     let placeholder = make_nsstring(&t("clipboard.search_placeholder"));
     let _: () = msg_send![field, setPlaceholderString: placeholder];
     CFRelease(placeholder as *const c_void);
+    let query = with_clipboard_ui(|ui| ui.search_query.clone());
+    let text = make_nsstring(&query);
+    let _: () = msg_send![field, setStringValue: text];
+    CFRelease(text as *const c_void);
     let _: () = msg_send![field, setHidden: false];
     let _: () = msg_send![field, setDelegate: observer()];
-    let _: () = msg_send![footer.0, addSubview: field];
+    let _: () = msg_send![toolbar.0, addSubview: field];
     *SEARCH_FIELD.lock().unwrap() = Some(ObjPtr::new(field));
     release_obj(field);
 
@@ -1813,10 +1818,8 @@ pub(super) unsafe fn ensure_picker_window() {
     let _: () = msg_send![container, setAutoresizingMask: 0u64];
     add_picker_hover_tracking(content_parent, container);
 
-    // A fixed header strip holding the search field + the clear button; it does NOT scroll
-    // with the list (scrolling text used to bleed through the translucent tiles). Flipped so
-    // the search/clear frames work unchanged.
-    let header_strip: *mut AnyObject = {
+    // A small, fixed top inset keeps the toolbar controls clear of the rounded corners.
+    {
         let strip: *mut AnyObject = msg_send![header_strip_class(), alloc];
         let strip: *mut AnyObject = msg_send![
             strip,
@@ -1833,8 +1836,7 @@ pub(super) unsafe fn ensure_picker_window() {
         // The search field's own fill is translucent and its text sits on the panel material
         // otherwise; the material is the panel's surface.
         *PICKER_HEADER_STRIP.lock().unwrap() = Some(ObjPtr::new(strip));
-        strip
-    };
+    }
 
     // NSScrollView: wheel scrolling + a custom scroll indicator (the system scroller is
     // replaced for a cleaner look on the glass). It only occupies the area below the header
@@ -1842,10 +1844,7 @@ pub(super) unsafe fn ensure_picker_window() {
     let scroll: *mut AnyObject = msg_send![class!(NSScrollView), alloc];
     let scroll: *mut AnyObject = msg_send![
         scroll,
-        initWithFrame: NSRect::new(
-            NSPoint::new(0.0, FOOTER_H),
-            NSSize::new(w, h - header_strip_h() - FOOTER_H)
-        )
+        initWithFrame: detail_content_frame(NSSize::new(w, h))
     ];
     let _: () = msg_send![scroll, setAutoresizingMask: 18u64];
     let _: () = msg_send![scroll, setBorderType: 0u64]; // NSNoBorder
@@ -1898,16 +1897,11 @@ pub(super) unsafe fn ensure_picker_window() {
     *SCROLL_VIEW.lock().unwrap() = Some(ObjPtr::new(scroll));
     *SCROLL_INDICATOR.lock().unwrap() = Some(ObjPtr::new(indicator));
 
-    // The top bar is gone: the list starts at the panel's top padding. The search field lives in
-    // the footer instead (see `build_picker_search_field`).
-    // Clear actions moved into the options popover (step C); their labels and
-    // handlers stay live through `update_clear_action_labels`, which no-ops on no buttons.
     update_clear_action_labels();
 
-    build_footer(content_parent, w);
+    build_picker_toolbar(content_parent, NSSize::new(w, h));
     build_picker_search_field();
-    // The toast label (the new mockup's .toast): a dark rounded pill at the bottom center,
-    // above the footer.
+    // The toast still appears at the bottom center over the list.
     let toast_label: *mut AnyObject = msg_send![class!(NSTextField), alloc];
     let toast_label: *mut AnyObject = msg_send![
         toast_label,
@@ -3872,20 +3866,80 @@ pub(super) fn clamp_selection(sel: usize, len: usize) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EscapeLevel {
     Detail,
-    Search,
+    ClearQuery,
+    LeaveSearch,
     Favorites,
     Hide,
 }
 
-pub(super) fn escape_level(detail: bool, search: bool, favorites: bool) -> EscapeLevel {
+pub(super) fn escape_level(
+    detail: bool,
+    has_query: bool,
+    search_focused: bool,
+    favorites: bool,
+) -> EscapeLevel {
     if detail {
         EscapeLevel::Detail
-    } else if search {
-        EscapeLevel::Search
+    } else if has_query {
+        EscapeLevel::ClearQuery
+    } else if search_focused {
+        EscapeLevel::LeaveSearch
     } else if favorites {
         EscapeLevel::Favorites
     } else {
         EscapeLevel::Hide
+    }
+}
+
+/// The list and AppKit's search field editor share the same Escape behavior.
+pub(super) unsafe fn handle_picker_escape(search_focused: bool) {
+    let has_query = with_clipboard_ui(|ui| !ui.search_query.is_empty());
+    match escape_level(
+        detail_visible(),
+        has_query,
+        search_focused,
+        favorites_mode(),
+    ) {
+        EscapeLevel::Detail => {
+            hide_detail();
+            if search_focused {
+                focus_picker_search();
+            }
+        }
+        EscapeLevel::ClearQuery => {
+            let field = *SEARCH_FIELD.lock().unwrap();
+            if let Some(field) = field {
+                let editor: *mut AnyObject = msg_send![field.0, currentEditor];
+                if !editor.is_null() {
+                    let empty = make_nsstring("");
+                    let _: () = msg_send![editor, setString: empty];
+                    CFRelease(empty as *const c_void);
+                }
+            }
+            clear_search();
+            rebuild_rows();
+        }
+        EscapeLevel::LeaveSearch => {
+            let window = *PICKER_WINDOW.lock().unwrap();
+            if let (Some(window), Some(container)) = (window, picker_container_ptr()) {
+                let _: bool = msg_send![window.0, makeFirstResponder: container];
+            }
+        }
+        EscapeLevel::Favorites => {
+            set_favorites_mode(false);
+            set_picker_selection(0);
+            rebuild_rows();
+            refresh_favorites_button();
+        }
+        EscapeLevel::Hide => hide_picker(),
+    }
+}
+
+pub(super) unsafe fn focus_picker_search() {
+    let field = *SEARCH_FIELD.lock().unwrap();
+    let window = *PICKER_WINDOW.lock().unwrap();
+    if let (Some(field), Some(window)) = (field, window) {
+        let _: bool = msg_send![window.0, makeFirstResponder: field.0];
     }
 }
 
@@ -3898,7 +3952,7 @@ pub(super) extern "C" fn container_key_down(_self: *mut c_void, _cmd: Sel, event
 unsafe fn container_key_down_inner(_self: *mut c_void, _cmd: Sel, event: *mut c_void) {
     unsafe {
         let keycode: u16 = msg_send![event as *mut AnyObject, keyCode];
-        // Cmd+F (keycode 3 + Command modifier 0x100000): focus the top search field.
+        // Cmd+F (keycode 3 + Command modifier 0x100000): focus the footer search field.
         // When the field is already focused, the key goes to the field editor and never
         // reaches here -- a natural no-op.
         let mods: u64 = msg_send![event as *mut AnyObject, modifierFlags];
@@ -3927,18 +3981,7 @@ unsafe fn container_key_down_inner(_self: *mut c_void, _cmd: Sel, event: *mut c_
             return;
         }
         if keycode == 3 && (mods & 0x0010_0000) != 0 {
-            if let Some(f) = *SEARCH_FIELD.lock().unwrap() {
-                let window = match *PICKER_WINDOW.lock().unwrap() {
-                    Some(w) => w.0,
-                    None => return,
-                };
-                if !crate::clipboard::search_expanded() {
-                    crate::clipboard::set_search_expanded(true);
-                    apply_search_visibility();
-                }
-                // makeFirstResponder: returns BOOL ('B').
-                let _: bool = msg_send![window, makeFirstResponder: f.0];
-            }
+            focus_picker_search();
             return;
         }
         // The selectable range is the current display list (post-filter; scrolling reveals
@@ -4043,38 +4086,7 @@ unsafe fn container_key_down_inner(_self: *mut c_void, _cmd: Sel, event: *mut c_
                 // remains to show).
                 retarget_detail_after_delete(incremental);
             }
-            53 => {
-                match escape_level(
-                    detail_visible(),
-                    crate::clipboard::search_expanded(),
-                    crate::clipboard::favorites_mode(),
-                ) {
-                    EscapeLevel::Detail => {
-                        hide_detail();
-                        return;
-                    }
-                    EscapeLevel::Search => {
-                        clear_search();
-                        crate::clipboard::set_search_expanded(false);
-                        apply_search_visibility();
-                        unsafe { rebuild_rows() };
-                        if let Some(container) = picker_container_ptr() {
-                            if let Some(window) = *PICKER_WINDOW.lock().unwrap() {
-                                let _: bool = msg_send![window.0, makeFirstResponder: container];
-                            }
-                        }
-                        return;
-                    }
-                    EscapeLevel::Favorites => {
-                        crate::clipboard::set_favorites_mode(false);
-                        set_picker_selection(0);
-                        unsafe { rebuild_rows() };
-                        refresh_favorites_button();
-                        return;
-                    }
-                    EscapeLevel::Hide => hide_picker(),
-                }
-            }
+            53 => handle_picker_escape(false),
             _ => {}
         }
     }

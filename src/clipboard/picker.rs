@@ -53,11 +53,7 @@ pub(super) fn picker_list_width() -> f64 {
     }
 }
 
-/// Reflow chrome from the live panel geometry; row layout uses its own list width.
-///
-/// The top bar is gone: the search field belongs to the footer, so this function must not
-/// frame it from the retired header geometry (doing so moved the live field to the panel's top
-/// and resized an ancestor view instead). The footer rebuild owns the field's frame.
+/// Reflow the fixed toolbar and the scrollable body from the live panel geometry.
 unsafe fn layout_picker_chrome(size: NSSize) {
     if let Some(strip) = *PICKER_HEADER_STRIP.lock().unwrap() {
         let _: () = msg_send![strip.0, setFrame: NSRect::new(NSPoint::new(0.0, size.height - header_strip_h()), NSSize::new(size.width, header_strip_h()))];
@@ -65,14 +61,22 @@ unsafe fn layout_picker_chrome(size: NSSize) {
     let list_scroll = *SCROLL_VIEW.lock().unwrap();
     if let Some(scroll) = list_scroll {
         let _: () = msg_send![scroll.0, setAutoresizingMask: 0u64];
-        let _: () = msg_send![scroll.0, setFrame: NSRect::new(NSPoint::new(0.0, FOOTER_H), NSSize::new(picker_list_width(), (size.height - header_strip_h() - FOOTER_H).max(0.0)))];
+        let mut frame = detail_content_frame(size);
+        frame.size.width = picker_list_width();
+        let _: () = msg_send![scroll.0, setFrame: frame];
     }
     let content_parent = *PICKER_CONTENT_PARENT.lock().unwrap();
     if let Some(parent) = content_parent {
-        // Rebuild only when the footer width changes; selection changes must not recreate chrome.
-        static FOOTER_WIDTH: AtomicU64 = AtomicU64::new(PICKER_W.to_bits());
-        if FOOTER_WIDTH.swap(size.width.to_bits(), Ordering::SeqCst) != size.width.to_bits() {
-            relayout_footer(parent.0, size.width);
+        let toolbar = *PICKER_TOOLBAR.lock().unwrap();
+        if let Some(toolbar) = toolbar {
+            let current: NSRect = msg_send![toolbar.0, frame];
+            let target = picker_toolbar_frame(size);
+            // Widening adds the count and shortcuts. Height-only changes just move the toolbar.
+            if current.size.width != target.size.width {
+                relayout_picker_toolbar(parent.0, size);
+            } else if current != target {
+                let _: () = msg_send![toolbar.0, setFrame: target];
+            }
         }
     }
     update_scroll_indicator();
@@ -735,7 +739,6 @@ pub(super) fn show_picker() {
         hide_detail();
         clear_search();
         super::set_favorites_mode(false);
-        super::set_search_expanded(false);
         let window = match *PICKER_WINDOW.lock().unwrap() {
             Some(w) => w.0,
             None => return,
@@ -1826,7 +1829,7 @@ pub(super) unsafe fn show_detail_for_sel() {
             } else {
                 0.0
             },
-            FOOTER_H,
+            body.origin.y,
         ),
         NSSize::new(target_w, target_h),
     );
@@ -2012,16 +2015,19 @@ pub(super) fn detail_expands_at_width(available_width: f64) -> bool {
     !picker_layout(available_width, true).split
 }
 
-/// The rect the picker body occupies, in the panel's flipped coordinates: under the header strip
-/// and above the footer. The list scroll view and the in-pane detail both stand in it, so switching
-/// between them moves the body from one surface to the other without moving the chrome.
+/// The fixed toolbar sits below the rounded panel's top padding.
+pub(super) fn picker_toolbar_frame(panel: NSSize) -> NSRect {
+    NSRect::new(
+        NSPoint::new(0.0, (panel.height - header_strip_h() - FOOTER_H).max(0.0)),
+        NSSize::new(panel.width, FOOTER_H),
+    )
+}
+
+/// The list and detail share the space below the toolbar in bottom-left panel coordinates.
 pub(super) fn detail_content_frame(panel: NSSize) -> NSRect {
     NSRect::new(
-        NSPoint::new(0.0, FOOTER_H),
-        NSSize::new(
-            panel.width,
-            (panel.height - header_strip_h() - FOOTER_H).max(0.0),
-        ),
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(panel.width, picker_toolbar_frame(panel).origin.y),
     )
 }
 

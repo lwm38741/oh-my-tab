@@ -453,7 +453,8 @@ pub(super) struct SettingsUi {
     clipboard_auto_expire_days_value_label: *mut AnyObject,        // auto-expire value
     clipboard_image_rows: *mut AnyObject,                          // image row height (1..3 rows)
     clipboard_image_rows_value_label: *mut AnyObject,              // image-rows value
-    clipboard_show_source_app: *mut AnyObject,                     // show the source app
+    clipboard_history_count_value: *mut AnyObject,
+    clipboard_show_source_app: *mut AnyObject, // show the source app
     // (follow the pinned entry / keep current position)
     clipboard_picker_placement: *mut AnyObject, // clipboard on the cursor screen
     // (follow the cursor / screen center)
@@ -648,10 +649,6 @@ pub(crate) fn refresh_clipboard_shortcut_control_from_config() {
     dispatch::refresh_clipboard_shortcut_record_control();
 }
 
-pub(crate) fn refresh_clipboard_separate_clear_all_switch_from_config() {
-    dispatch::refresh_clipboard_separate_clear_all_switch_from_config();
-}
-
 /// Re-read the pause switch after a change that did not come from the switch itself (the menu item,
 /// a config reload, or a resume that failed and forced the persisted intent back to paused).
 pub(crate) fn refresh_clipboard_pause_switch_from_config() {
@@ -662,6 +659,17 @@ pub(crate) fn refresh_clipboard_pause_switch_from_config() {
 /// reload, an import, or a defaults restore).
 pub(crate) fn refresh_clipboard_max_entries_from_config() {
     dispatch::refresh_clipboard_max_entries_from_config();
+}
+
+fn clipboard_history_count_text() -> String {
+    let (total, favorites) = crate::clipboard::history_counts();
+    let total = crate::i18n::t_count("clipboard.footer_count", total);
+    if favorites == 0 {
+        total
+    } else {
+        let favorites = crate::i18n::t_count("clipboard.footer_favorites", favorites);
+        format!("{total}（{favorites}）")
+    }
 }
 
 /// The text the entry-limit field must show: the uncommitted draft when the user typed one,
@@ -1895,14 +1903,6 @@ fn load_settings_from(cfg: &Config, requested_page: Option<usize>) {
             // hide_menu_bar_icon: the switch reflects the saved value; the status item itself is
             // toggled by runtime_config, so the launch path and a live edit agree.
             let _: () = msg_send![ui.hide_menu_bar_icon, setState: if cfg.startup.hide_menu_bar_icon { 1isize } else { 0isize }];
-            let _: () = msg_send![
-                ui.update_auto_check,
-                setState: if cfg.updates.automatically_check { 1isize } else { 0isize }
-            ];
-            let _: () = msg_send![
-                ui.update_auto_download,
-                setState: if cfg.updates.automatically_download { 1isize } else { 0isize }
-            ];
             update_windows_controls_enabled(ui);
 
             // Mouse page: filled only when it is the page being opened, or when it is the page on screen
@@ -1937,14 +1937,6 @@ fn load_settings_from(cfg: &Config, requested_page: Option<usize>) {
             let _: () = msg_send![
                 ui.clipboard_clear_on_quit,
                 setState: if cfg.clipboard.clear_on_quit { 1isize } else { 0isize }
-            ];
-            let _: () = msg_send![
-                ui.clipboard_separate_clear_all,
-                setState: if cfg.clipboard.separate_clear_all {
-                    1isize
-                } else {
-                    0isize
-                }
             ];
             let _: () = msg_send![
                 ui.clipboard_show_source_app,
@@ -2019,17 +2011,6 @@ unsafe fn materialize_mouse_page(
     widgets::set_switch_state_immediate(ui.enable_mouse, cfg.mouse.enabled);
     // Fill the mouse page's per-device controls (reverse/accel/mode/line count/preset).
     fill_mouse_device_controls(ui, &resolved, snapshot);
-
-    // The mappings in-edit = the selected device's OWN profile mappings (not the merged values:
-    // edits/deletes only touch this device's dedicated profile; the wildcard "All Mice" profile has no UI
-    // entry, so it isn't edited here).
-    let dev = current_selected_device();
-    let prof_idx = find_profile_index(cfg, dev);
-    *MAPPING_EDITS.lock().unwrap() = prof_idx
-        .map(|i| cfg.mouse.profiles[i].button_mappings.clone())
-        .unwrap_or_default();
-
-    render_mapping_rows_locked(ui);
 
     // Rebuild the device popup (refreshed on each settings open to reflect hot-plug).
     rebuild_device_popup(ui, snapshot);
@@ -2111,8 +2092,6 @@ unsafe fn fill_mouse_device_controls(
     let _: () = msg_send![ui.line_count, setIntegerValue: resolved.line_count as isize];
     // Sync the slider's value label.
     set_field(ui.line_count_value_label, resolved.line_count);
-    // The mappings master switch: the effective value (merged across profiles), filled silently.
-    widgets::set_switch_state_immediate(ui.mapping_enabled, resolved.button_mappings_enabled);
     // Pointer acceleration / tracking speed: the configured value wins; when unset, show the
     // device's live value (same as LinearMouse -- read the device instead of inventing a
     // default); the fallback applies only when that read fails.

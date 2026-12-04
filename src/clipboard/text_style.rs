@@ -1149,8 +1149,8 @@ pub(super) fn footer_hint_frames() -> Vec<(f64, f64, f64, f64)> {
 /// the left edge the right-to-left legend row must clear, so the validator measures it too.
 static FOOTER_COUNT_LABEL: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
 
-/// The footer root: rebuilt on locale changes so shortcut legends reflow to their new widths.
-pub(super) static FOOTER_VIEW: MainThreadSlot<Option<ObjPtr>> =
+/// The toolbar root: rebuilt on locale changes so shortcut legends reflow to their new widths.
+pub(super) static PICKER_TOOLBAR: MainThreadSlot<Option<ObjPtr>> =
     unsafe { MainThreadSlot::new(None) };
 
 /// the toast label (the new mockup's .toast).
@@ -1257,51 +1257,45 @@ pub(super) fn refresh_footer_count(total: usize) {
     }
 }
 
-/// Rebuild the footer when the panel width or locale changes.
+/// Rebuild the toolbar when the panel width or locale changes.
 /// Call without holding `CLIP_HISTORY`: the count is restored from the current history.
-pub(super) unsafe fn relayout_footer(parent: *mut AnyObject, width: f64) {
-    let old_footer = FOOTER_VIEW.lock().unwrap().take();
+pub(super) unsafe fn relayout_picker_toolbar(parent: *mut AnyObject, panel_size: NSSize) {
+    let old_toolbar = PICKER_TOOLBAR.lock().unwrap().take();
     *FOOTER_COUNT.lock().unwrap() = None;
     *FOOTER_COUNT_LABEL.lock().unwrap() = None;
     FOOTER_LEGENDS.lock().unwrap().clear();
-    if let Some(footer) = old_footer {
-        let _: () = msg_send![footer.0, removeFromSuperview];
+    if let Some(toolbar) = old_toolbar {
+        let _: () = msg_send![toolbar.0, removeFromSuperview];
     }
-    // The old footer owned the search field; drop the stale pointer before the rebuild creates
-    // the new footer chrome.
+    // The old toolbar owned the search field.
     *super::SEARCH_FIELD.lock().unwrap() = None;
-    build_footer(parent, width);
+    build_picker_toolbar(parent, panel_size);
     super::detail::build_picker_search_field();
-    // The freshly built footer starts collapsed; re-apply the live state so a width change
-    // during an expanded search still puts the star at the trailing edge and hides the toggle.
+    // Refresh the star for the active page after replacing the toolbar.
     super::detail::apply_search_visibility();
     let total = CLIP_HISTORY.lock().unwrap().len();
     refresh_footer_count(total);
     super::drag::raise_drag_surface(parent);
 }
 
-/// Build the footer (the mockup's .footer): a top hairline + the entry count + shortcut
-/// legends (kbd keycaps). Non-flipped coords (y=0 at the bottom), 43pt tall, pinned to the
-/// window's bottom edge.
-pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
-    // Put the footer in its own root view so locale changes can replace it as a whole instead
-    // of retaining pointers to every individual legend.
-    let footer: *mut AnyObject = msg_send![class!(NSView), alloc];
-    let footer: *mut AnyObject = msg_send![
-        footer,
-        initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, FOOTER_H))
-    ];
-    let _: () = msg_send![parent, addSubview: footer];
-    release_obj(footer);
-    *FOOTER_VIEW.lock().unwrap() = Some(ObjPtr::new(footer));
-    let parent = footer;
+/// Build the fixed toolbar, including expanded-only counters and shortcuts.
+pub(super) unsafe fn build_picker_toolbar(parent: *mut AnyObject, panel_size: NSSize) {
+    let w = panel_size.width;
+    let toolbar: *mut AnyObject = msg_send![class!(NSView), alloc];
+    let toolbar: *mut AnyObject =
+        msg_send![toolbar, initWithFrame: picker_toolbar_frame(panel_size)];
+    let _: () = msg_send![toolbar, setAutoresizingMask: 8u64]; // NSViewMinYMargin
+    let _: () = msg_send![parent, addSubview: toolbar];
+    release_obj(toolbar);
+    *PICKER_TOOLBAR.lock().unwrap() = Some(ObjPtr::new(toolbar));
+    let parent = toolbar;
 
-    // the top hairline.
+    // Separate the toolbar from the content below it.
     let line: *mut AnyObject = msg_send![class!(NSView), alloc];
     let line: *mut AnyObject = msg_send![
         line,
         initWithFrame: NSRect::new(
-            NSPoint::new(0.0, FOOTER_H - 1.0),
+            NSPoint::new(0.0, 0.0),
             NSSize::new(w, 1.0)
         )
     ];
@@ -1383,7 +1377,7 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
         "gearshape",
         footer_settings_button_x(),
         sel!(openClipboardSettings:),
-        "clipboard.settings_tooltip",
+        "clipboard.open_settings",
     );
 
     // Only when the detail pane widens the panel past PICKER_W, show the item count and 4
@@ -1542,7 +1536,8 @@ pub(super) unsafe fn build_footer(parent: *mut AnyObject, w: f64) {
         let _ = i;
     }
     // Place the item count just left of the shortcut legends in the expanded detail footer.
-    let count_x = (x - FOOTER_COUNT_W - 4.0).max(footer_settings_button_x() + FOOTER_ICON_BTN + 16.0);
+    let count_x =
+        (x - FOOTER_COUNT_W - 4.0).max(footer_settings_button_x() + FOOTER_ICON_BTN + 16.0);
     let count_label: *mut AnyObject = msg_send![class!(NSTextField), alloc];
     let count_label: *mut AnyObject = msg_send![
         count_label,
@@ -1844,11 +1839,11 @@ pub fn refresh_localized_ui() {
         let _ = localized_filter_labels();
         update_clear_action_labels();
 
-        // English footer legends have different widths; replace the whole footer to rerun its
+        // English toolbar legends have different widths; replace the whole toolbar to rerun its
         // right-to-left layout.
         if let Some(parent) = *PICKER_CONTENT_PARENT.lock().unwrap() {
             let bounds: NSRect = msg_send![parent.0, bounds];
-            relayout_footer(parent.0, bounds.size.width);
+            relayout_picker_toolbar(parent.0, bounds.size);
         }
         rebuild_rows();
         // Rebuilding the footer appends it after the transparent drag surface. Raise the surface

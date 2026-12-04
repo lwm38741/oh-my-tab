@@ -1716,24 +1716,17 @@ pub(super) unsafe fn build_clipboard_page(
 
     // ---- Status & keyboard shortcuts info card ----
     canvas.next_section();
-    let (total_entries, favorite_entries) = crate::clipboard::history_counts();
-    let count_summary = if favorite_entries > 0 {
-        format!(
-            "{}（{}）",
-            crate::i18n::t_count("clipboard.footer_count", total_entries),
-            crate::i18n::t_count("clipboard.footer_favorites", favorite_entries)
-        )
-    } else {
-        crate::i18n::t_count("clipboard.footer_count", total_entries)
-    };
+    let count_summary = clipboard_history_count_text();
+    let count_title = t("settings.row_clipboard_current_records");
     let cy = canvas.next_row(described_row_h);
     record_settings_search_row(
         SettingsPageId::Clipboard,
         canvas.last_row(),
-        &count_summary,
+        &count_title,
         None,
     );
     let count_val = make_value_label(ctrl_x, cy + 16.0, ctrl_w, 18.0, &count_summary);
+    ui.clipboard_history_count_value = count_val;
     apply_settings_text_role(count_val, SettingsTextRole::Secondary);
     let _: () = msg_send![count_val, setAlignment: 2isize]; // right
     SettingsRow::tall_before_control(
@@ -1742,7 +1735,7 @@ pub(super) unsafe fn build_clipboard_page(
         cy,
         ctrl_x,
         super::SETTINGS_CONTROL_LABEL_GAP,
-        &t("settings.row_clipboard_max_entries"),
+        &count_title,
         count_val,
     );
 

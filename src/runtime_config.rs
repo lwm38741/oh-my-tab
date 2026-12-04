@@ -320,9 +320,6 @@ pub(crate) fn apply_config_change(old: &Config, new: &Config, source: ConfigChan
     }
     if flags.clipboard_clear_actions {
         crate::clipboard::refresh_clear_actions_after_config_change();
-        // An already-open settings window must re-read the switch too, or it shows the old
-        // value while the picker header already follows the new one.
-        crate::settings::refresh_clipboard_separate_clear_all_switch_from_config();
     }
     if flags.clipboard_max_entries {
         // Lowering the limit is part of the change, not of the next copy: trim the history now, so

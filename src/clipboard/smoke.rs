@@ -342,6 +342,46 @@ pub(crate) fn smoke_runner() -> bool {
     // Second show: rebuild_rows removes the old rows first (the former UAF path).
     show_picker();
     unsafe {
+        let check_toolbar = || {
+            let window = (*PICKER_WINDOW.lock().unwrap()).expect("picker window");
+            let panel = crate::glass::panel_frame_of(window.0).size;
+            let toolbar = (*PICKER_TOOLBAR.lock().unwrap()).expect("picker toolbar");
+            let toolbar_frame: NSRect = msg_send![toolbar.0, frame];
+            assert_eq!(toolbar_frame, picker_toolbar_frame(panel));
+            let scroll = (*SCROLL_VIEW.lock().unwrap()).expect("picker list");
+            let scroll_frame: NSRect = msg_send![scroll.0, frame];
+            assert_eq!(
+                scroll_frame.origin.y + scroll_frame.size.height,
+                toolbar_frame.origin.y
+            );
+            let field = (*SEARCH_FIELD.lock().unwrap()).expect("search field");
+            let search_frame: NSRect = msg_send![field.0, frame];
+            assert_eq!(
+                search_frame.size.width,
+                footer_search_field_width(panel.width)
+            );
+            (panel, toolbar_frame)
+        };
+        let (collapsed, toolbar) = check_toolbar();
+        set_picker_selection(0);
+        show_detail_for_sel();
+        assert!(detail_visible(), "the fixture must open a real detail pane");
+        let (expanded, moved_toolbar) = check_toolbar();
+        assert_eq!(moved_toolbar.origin.y, toolbar.origin.y);
+        let detail = (*DETAIL_CONTENT.lock().unwrap()).expect("detail body");
+        let frame: NSRect = msg_send![detail.0, frame];
+        assert_eq!(frame.origin.y + frame.size.height, moved_toolbar.origin.y);
+        if expanded.width > PICKER_W + 40.0 {
+            assert!(
+                footer_legends_layout_is_sane(),
+                "expanded toolbar shortcut layout"
+            );
+        }
+        hide_detail();
+        assert_eq!(check_toolbar().0, collapsed);
+        eprintln!("[smoke-clipboard] toolbar placement passed (compact and detail)");
+    }
+    unsafe {
         let window = (*PICKER_WINDOW.lock().unwrap()).expect("picker window after show");
         let original_frame = crate::glass::panel_frame_of(window.0);
         let original_appearance = CONFIG.read().unwrap().appearance.clone();

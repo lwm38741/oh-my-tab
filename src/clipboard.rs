@@ -1508,8 +1508,6 @@ static SEARCH_CLEAR_HOVERED: AtomicBool = AtomicBool::new(false);
 static SEARCH_CLEAR_BUTTON: MainThreadSlot<Option<ObjPtr>> = unsafe { MainThreadSlot::new(None) };
 /// Whether the picker is showing the favorites page instead of the full history.
 static FAVORITES_MODE: AtomicBool = AtomicBool::new(false);
-/// Whether the footer's search field is expanded.
-static SEARCH_EXPANDED: AtomicBool = AtomicBool::new(false);
 /// The picker's showing generation: bumped on every show and hide, so a deferred outside-click
 /// dismissal queued against an older showing can never close the current one.
 static SHOWING: AtomicU64 = AtomicU64::new(0);
@@ -1547,14 +1545,6 @@ pub(super) fn favorites_mode() -> bool {
 
 pub(super) fn set_favorites_mode(on: bool) {
     FAVORITES_MODE.store(on, Ordering::SeqCst);
-}
-
-pub(super) fn search_expanded() -> bool {
-    SEARCH_EXPANDED.load(Ordering::SeqCst)
-}
-
-pub(super) fn set_search_expanded(on: bool) {
-    SEARCH_EXPANDED.store(on, Ordering::SeqCst);
 }
 
 /// The visible list for the current page: the query filter, then the favorites page's pin filter.
@@ -5699,21 +5689,22 @@ mod tests {
         );
     }
 
-    /// The body rect is what the list and the in-pane detail take turns occupying: under the header
-    /// strip, above the footer, the full width.
+    /// The list and detail begin below the shared toolbar at both panel widths.
     #[test]
     fn detail_body_rect_is_the_picker_body() {
         use super::{detail_content_frame, header_strip_h, FOOTER_H};
         use objc2_foundation::NSSize;
-        let panel = NSSize::new(560.0, 584.0);
-        let frame = detail_content_frame(panel);
-        assert_eq!(frame.origin.x, 0.0);
-        assert_eq!(frame.origin.y, FOOTER_H);
-        assert_eq!(frame.size.width, panel.width);
-        assert_eq!(
-            frame.size.height,
-            panel.height - header_strip_h() - FOOTER_H
-        );
+        for width in [470.0, 960.0] {
+            let panel = NSSize::new(width, 580.0);
+            let frame = detail_content_frame(panel);
+            assert_eq!(frame.origin.x, 0.0);
+            assert_eq!(frame.origin.y, 0.0);
+            assert_eq!(frame.size.width, panel.width);
+            assert_eq!(
+                frame.size.height,
+                panel.height - header_strip_h() - FOOTER_H
+            );
+        }
     }
     /// The "尺寸" row comes from the PNG's own header, so it needs no AppKit: the crash that
     /// made this a header read was an NSImage rep geometry proxy that had no `pixelsWide`.
@@ -6494,12 +6485,26 @@ mod tests {
         assert!(key.is_empty());
     }
     #[test]
-    fn escape_layers_detail_then_search_then_favorites_then_hide() {
+    fn escape_layers_detail_query_search_focus_favorites_then_hide() {
         use crate::clipboard::detail::{escape_level, EscapeLevel};
-        assert_eq!(escape_level(true, true, true), EscapeLevel::Detail);
-        assert_eq!(escape_level(false, true, true), EscapeLevel::Search);
-        assert_eq!(escape_level(false, false, true), EscapeLevel::Favorites);
-        assert_eq!(escape_level(false, false, false), EscapeLevel::Hide);
+        assert_eq!(escape_level(true, true, true, true), EscapeLevel::Detail);
+        assert_eq!(
+            escape_level(false, true, true, true),
+            EscapeLevel::ClearQuery
+        );
+        assert_eq!(
+            escape_level(false, true, false, true),
+            EscapeLevel::ClearQuery
+        );
+        assert_eq!(
+            escape_level(false, false, true, true),
+            EscapeLevel::LeaveSearch
+        );
+        assert_eq!(
+            escape_level(false, false, false, true),
+            EscapeLevel::Favorites
+        );
+        assert_eq!(escape_level(false, false, false, false), EscapeLevel::Hide);
     }
 
     #[test]
@@ -6561,7 +6566,7 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_is_470_wide_with_no_top_bar() {
+    fn picker_sizes_keep_the_toolbar_controls_fixed() {
         assert_eq!(PICKER_W, 470.0);
         assert_eq!(super::model::header_strip_h(), TOP_PAD_Y);
         assert_eq!(TOP_PAD_Y, 10.0);

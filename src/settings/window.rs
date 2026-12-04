@@ -250,6 +250,13 @@ pub(super) fn select_sidebar(idx: usize) {
             if idx == SETTINGS_ABOUT_PAGE_INDEX {
                 refresh_permission_statuses(ui);
             }
+            if idx == SETTINGS_CLIPBOARD_PAGE_INDEX {
+                // The page may have been prewarmed before the encrypted history finished loading.
+                set_field(
+                    ui.clipboard_history_count_value,
+                    clipboard_history_count_text(),
+                );
+            }
             // A just-shown page needs a layout pass first so the clip bounds are correct;
             // then scroll it to the top. layoutIfNeeded lives on the window, not the scroll view.
             let _: () = msg_send![ui.window, layoutIfNeeded];
@@ -264,8 +271,10 @@ pub(super) fn select_sidebar(idx: usize) {
     // Landing on the Mouse page has to fill it: the value load skipped it when this open came in on
     // another page. This runs after the closure above, because the materialization re-borrows the settings
     // slot and a nested borrow would be swallowed by the reentrancy guard.
-    let snapshot = crate::mouse::device::snapshot();
-    crate::settings::materialize_mouse_page_if_visible(&snapshot);
+    if idx == SETTINGS_MOUSE_PAGE_INDEX {
+        let snapshot = crate::mouse::device::snapshot();
+        crate::settings::materialize_mouse_page_if_visible(&snapshot);
+    }
     // With a query active the pages are not what the pane shows: the results stand in for them, so
     // the visibility just applied above has to be corrected (and a rebuild's results re-rendered
     // from the current locale). Runs outside the closure for the same reentrancy reason.
@@ -1653,10 +1662,6 @@ unsafe fn clipboard_exclusion_rows_use_the_shared_row_height() -> bool {
 // without exactly one declaration. Opens the real settings window for every page.
 // SMOKE_DISTURBS=focus
 pub(crate) fn settings_layout_smoke_runner() -> bool {
-    const UPDATE_CARD_EXPANSION_REQUEST: f64 = 640.0;
-    // The page layout reserves part of the requested host height for the row and bottom padding;
-    // keep the existing 500pt document-growth floor and request enough content height to clear it.
-    const MIN_UPDATE_DOCUMENT_GROWTH: f64 = 500.0;
     unsafe {
         if !widgets::smoke_text_field_line_fragments() {
             log_info!("[smoke-settings-layout] NSTextField line-fragment smoke failed");
@@ -1665,6 +1670,18 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
         log_info!("[smoke-settings-layout] opening settings");
         show_settings();
         log_info!("[smoke-settings-layout] settings opened");
+        let removed_controls_absent = with_settings_ui(|ui| {
+            ui.as_ref().is_some_and(|ui| {
+                ui.update_card.is_null()
+                    && ui.mapping_card.is_null()
+                    && ui.clipboard_separate_clear_all.is_null()
+            })
+        });
+        if !removed_controls_absent {
+            log_info!("[smoke-settings-layout] a removed settings control was built");
+            hide_settings();
+            return false;
+        }
         if !clipboard_exclusion_rows_use_the_shared_row_height() {
             log_info!(
                 "[smoke-settings-layout] the clipboard exclusion rows do not use the shared row height"
@@ -2526,312 +2543,10 @@ pub(crate) fn settings_layout_smoke_runner() -> bool {
             }
         }
         log_info!("[smoke-settings-layout] all pages passed");
-        // Inline update content (release notes) expands the About page's Updates card. The page
-        // document must grow with the card, otherwise the bottom of the notes is cut off and cannot
-        // be scrolled to; the shared validator checks the expanded page against its document.
-        // Inline update flow: the About page's Updates card grows *below* the check-button row, i.e.
-        // below this page's document origin, so the document must grow with it (otherwise the release
-        // notes below the origin are outside the scroll range) and the whole page must travel as one
-        // block. Two cycles are checked: a normal one, and one after enlarging the window (it is
-        // user-resizable). The window clamps at the display height, so a viewport taller than the
-        // compact page -- where the fit is limited by the viewport instead of the content -- is not
-        // reachable here; that arithmetic is covered by
-        // `settings::tests::inline_update_room_follows_the_real_document_change`.
-        select_sidebar(SETTINGS_ABOUT_PAGE_INDEX);
-        let compact_state = update_flow_state();
-        let compact = about_panel_snapshot();
-        crate::settings::expand_update_section(UPDATE_CARD_EXPANSION_REQUEST);
-        let _: () = msg_send![window, layoutIfNeeded];
-        // The sidebar just scrolled About to its top and the expansion grew the document under it,
-        // so reflow must follow the new top. Nothing re-tops the page here, so this fails when the
-        // clip is left "growth" below the top -- the mouse page's materialize-after-scroll defect,
-        // on a page this smoke can grow without steering.
-        if !page_is_at_top(pages[SETTINGS_ABOUT_PAGE_INDEX]) {
-            log_info!("[smoke-settings-layout] the expanded About page is not scrolled to its top");
-            hide_settings();
-            return false;
-        }
-        let expanded_state = update_flow_state();
-        let expanded = about_panel_snapshot();
-        let first_inside = update_card_inside_document();
-        debug_validate_settings_page(pages[SETTINGS_ABOUT_PAGE_INDEX], "about-expanded");
-        // A later Sparkle phase can ask for a different panel height (release notes, download
-        // progress). The panel has to stay glued to the divider while it grows and the band has to
-        // stay collapsed, or the page grows by a row that is not there.
-        crate::settings::expand_update_section(UPDATE_CARD_EXPANSION_REQUEST + 120.0);
-        let _: () = msg_send![window, layoutIfNeeded];
-        let stage_state = update_flow_state();
-        let stage = about_panel_snapshot();
-        crate::settings::collapse_update_section();
-        let _: () = msg_send![window, layoutIfNeeded];
-        let collapsed_state = update_flow_state();
-        let collapsed = about_panel_snapshot();
-        let frame: NSRect = msg_send![window, frame];
-        let taller = NSRect::new(
-            frame.origin,
-            NSSize::new(frame.size.width, frame.size.height + 220.0),
-        );
-        let _: () = msg_send![window, setFrame: taller, display: true];
-        let _: () = msg_send![window, layoutIfNeeded];
-        let tall_compact = about_panel_snapshot();
-        crate::settings::expand_update_section(UPDATE_CARD_EXPANSION_REQUEST);
-        let _: () = msg_send![window, layoutIfNeeded];
-        let tall_expanded = about_panel_snapshot();
-        let second_inside = update_card_inside_document();
-        crate::settings::collapse_update_section();
-        let _: () = msg_send![window, layoutIfNeeded];
-        let tall_collapsed = about_panel_snapshot();
-
-        // Reopening Settings hands every page's layout owner the current viewport
-        // (`tighten_page_documents` -> `set_viewport`); the running flow's page must come back
-        // unchanged, and the collapse must still land on the compact page.
-        let offsets =
-            with_settings_ui(|ui| ui.as_ref().map(|ui| capture_settings_scroll_offsets(ui)))
-                .unwrap_or([NSPoint::new(0.0, 0.0); SETTINGS_PAGE_COUNT]);
-        crate::settings::expand_update_section(UPDATE_CARD_EXPANSION_REQUEST);
-        let _: () = msg_send![window, layoutIfNeeded];
-        let reopened_before = about_panel_snapshot();
-        show_settings_preserving(frame, SETTINGS_ABOUT_PAGE_INDEX, offsets);
-        let reopened = about_panel_snapshot();
-        let third_inside = update_card_inside_document();
-        crate::settings::collapse_update_section();
-        let _: () = msg_send![window, layoutIfNeeded];
-        let reopened_collapsed = about_panel_snapshot();
-
-        let (
-            Some(compact),
-            Some(expanded),
-            Some(stage),
-            Some(collapsed),
-            Some(tall_compact),
-            Some(tall_expanded),
-            Some(tall_collapsed),
-            Some(reopened_before),
-            Some(reopened),
-            Some(reopened_collapsed),
-            Some(compact_state),
-            Some(expanded_state),
-            Some(stage_state),
-            Some(collapsed_state),
-        ) = (
-            compact,
-            expanded,
-            stage,
-            collapsed,
-            tall_compact,
-            tall_expanded,
-            tall_collapsed,
-            reopened_before,
-            reopened,
-            reopened_collapsed,
-            compact_state,
-            expanded_state,
-            stage_state,
-            collapsed_state,
-        )
-        else {
-            log_info!("[smoke-settings-layout] inline update snapshots unavailable");
-            hide_settings();
-            return false;
-        };
-        // The page layout owner grows only the card and the space below it, so the checks are about
-        // the document, the card and the views inside -- not about the whole page travelling.
-        let inline_checks: [(&str, bool); 20] = [
-            // The notification delegate's selector, sent with all three arguments (see
-            // `will_present_smoke_check`): an arity slip crashes the app on the first real notice.
-            ("notification_delegate_invokes_the_handler", true),
-            ("inside", first_inside && second_inside && third_inside),
-            (
-                "expand_grows",
-                expanded.document_height > compact.document_height + MIN_UPDATE_DOCUMENT_GROWTH,
-            ),
-            ("collapse_restored", page_restored(&compact, &collapsed)),
-            (
-                "tall_expand_grows",
-                tall_expanded.document_height
-                    > tall_compact.document_height + MIN_UPDATE_DOCUMENT_GROWTH,
-            ),
-            (
-                "tall_collapse_restored",
-                page_restored(&tall_compact, &tall_collapsed),
-            ),
-            // The running flow's page has to survive the re-open untouched.
-            (
-                "reopen_stable",
-                page_restored(&reopened_before, &reopened)
-                    && page_restored(&compact, &reopened_collapsed),
-            ),
-            // Collapsing must land on the compact document exactly: the host row's consumption
-            // returns to zero, not to a 1pt floor.
-            (
-                "collapse_exact",
-                (collapsed_state.document_height - compact_state.document_height).abs() <= 0.5,
-            ),
-            // The card follows the host's bottom edge by the SHARED card inset. This used to be a
-            // literal 8 while `SettingsLayout::CARD_BOTTOM_INSET` had become 0.0, so the check
-            // demanded an 8pt overhang no card draws any more; deriving it from the token keeps the
-            // two in step when the design system moves.
-            (
-                "card_hugs_host",
-                (expanded_state.card_rect_bottom_from_host_bottom
-                    + components::SettingsLayout::CARD_BOTTOM_INSET)
-                    .abs()
-                    <= 0.5
-                    && (collapsed_state.card_rect_bottom_from_host_bottom
-                        + components::SettingsLayout::CARD_BOTTOM_INSET)
-                        .abs()
-                        <= 0.5,
-            ),
-            // The Update divider belongs on the shared row boundary. Compare its distance from the
-            // centered switch to the switch's half-row inset, derived from the live control frame and
-            // the row height; changing the mock's row height must not leave a stale pixel constant.
-            (
-                "divider_glued_to_row_above",
-                [&compact_state, &expanded_state, &collapsed_state]
-                    .iter()
-                    .all(|state| {
-                        let expected = -(components::SettingsLayout::SINGLE_LINE_ROW_H
-                            - state.row_control_height)
-                            / 2.0;
-                        (state.divider_from_row_above - expected).abs() <= 0.5
-                    }),
-            ),
-            // Visibility belongs to the owners: the collapsed page shows the check button and hides
-            // the update host, the running flow replaces the button with the host, and collapsing
-            // restores exactly that (a re-flow must never reveal a view its owner hid).
-            (
-                "visibility_compact",
-                !compact_state.button_hidden && compact_state.host_hidden,
-            ),
-            (
-                "visibility_expanded",
-                expanded_state.button_hidden && !expanded_state.host_hidden,
-            ),
-            (
-                "visibility_collapsed",
-                !collapsed_state.button_hidden && collapsed_state.host_hidden,
-            ),
-            // The action band's divider is part of the page, not a state the flow toggles: the check
-            // button and the inline panel are two occupants of one position below it.
-            (
-                "band_divider_visible",
-                [
-                    &compact_state,
-                    &expanded_state,
-                    &stage_state,
-                    &collapsed_state,
-                ]
-                .iter()
-                .all(|state| !state.divider_hidden),
-            ),
-            // The band puts its control on the row rhythm: `action_band_padding()` below the divider
-            // and the same distance above the card's bottom. A control flush with the divider and the
-            // card bottom (the old 38pt block) fails here.
-            (
-                "band_geometry_compact",
-                [&compact_state, &collapsed_state].iter().all(|state| {
-                    let pad = SettingsRow::action_band_padding();
-                    (state.button_below_divider - pad).abs() <= 0.5
-                        && (state.button_above_card_bottom - pad).abs() <= 0.5
-                }),
-            ),
-            // Below the band the hidden panel is parked one band height lower, out of the rows.
-            (
-                "panel_parked_below_band",
-                [&compact_state, &collapsed_state].iter().all(|state| {
-                    (state.host_top_from_divider + components::SettingsLayout::SINGLE_LINE_ROW_H)
-                        .abs()
-                        <= 0.5
-                }),
-            ),
-            // Collapsing the band is what puts the panel on the divider. A band that keeps its row
-            // leaves the panel a full row lower, with the old button slot showing as empty card.
-            (
-                "panel_glued_to_divider",
-                expanded_state.host_top_from_divider.abs() <= 0.5
-                    && stage_state.host_top_from_divider.abs() <= 0.5,
-            ),
-            // The stage request asks for a 120pt taller panel: the document follows it exactly, so
-            // neither the collapsed band nor the panel adds slack of its own.
-            (
-                "panel_stage_grows",
-                (stage.document_height - expanded.document_height - 120.0).abs() <= 0.5,
-            ),
-            // The restore control's surface is a document sibling of its container: every re-flow has
-            // to carry it along, and the control's own collapsed state must survive the flow.
-            (
-                "restore_surface_glued",
-                (compact_state.restore_surface_from_container
-                    - expanded_state.restore_surface_from_container)
-                    .abs()
-                    <= 0.5
-                    && (compact_state.restore_surface_from_container
-                        - collapsed_state.restore_surface_from_container)
-                        .abs()
-                        <= 0.5,
-            ),
-            (
-                "restore_state_stable",
-                !compact_state.restore_expanded
-                    && !expanded_state.restore_expanded
-                    && !collapsed_state.restore_expanded,
-            ),
-        ];
-        let failed: Vec<&str> = inline_checks
-            .iter()
-            .filter(|(_, ok)| !ok)
-            .map(|(name, _)| *name)
-            .collect();
-        if !failed.is_empty() {
-            log_info!(
-                "[smoke-settings-layout] inline update layout failed: {:?} (docs {:.1} {:.1} {:.1}) (flow {compact_state:?} {expanded_state:?} {collapsed_state:?})",
-                failed,
-                compact.document_height,
-                expanded.document_height,
-                collapsed.document_height,
-            );
-            hide_settings();
-            return false;
-        }
-        log_info!("[smoke-settings-layout] update flow passed");
         // The sidebar search: a query from this locale's own copy has to find a row on any page,
         // and the results (here: the empty state) have to cover the page area exactly.
         if !sidebar::settings_search_smoke_check() {
             log_info!("[smoke-settings-layout] sidebar search layout failed");
-            hide_settings();
-            return false;
-        }
-        // The action band's divider belongs to the row above it ("Automatically download and install
-        // updates"), and the search results borrow that row's views into their own card and hand them
-        // back. Query that row by its own label and prove it was really borrowed before exiting: the
-        // earlier fixtures matched other rows, so a band check after them would prove nothing about
-        // this ownership.
-        crate::settings::sidebar::apply_settings_search_query(&t(
-            "settings.row_update_auto_download",
-        ));
-        let update_row_borrowed = sidebar::update_row_borrowed_into_results();
-        crate::settings::sidebar::apply_settings_search_query("");
-        if !update_row_borrowed {
-            log_info!(
-                "[smoke-settings-layout] the update row was not borrowed into the search results"
-            );
-            hide_settings();
-            return false;
-        }
-        // A round trip must leave the band as it was: line visible, button back on the row rhythm,
-        // panel parked below the band.
-        let after_search = update_flow_state().is_some_and(|state| {
-            let pad = SettingsRow::action_band_padding();
-            !state.divider_hidden
-                && !state.button_hidden
-                && state.host_hidden
-                && (state.button_below_divider - pad).abs() <= 0.5
-                && (state.button_above_card_bottom - pad).abs() <= 0.5
-        });
-        if !after_search {
-            log_info!(
-                "[smoke-settings-layout] the update action band did not survive a search round trip"
-            );
             hide_settings();
             return false;
         }
@@ -2854,7 +2569,6 @@ pub(crate) fn settings_state_sync_smoke_runner() -> bool {
         cfg.layout.thumbnails_enabled = true;
         cfg.layout.focused_thumbnail_prewarm = true;
         cfg.layout.show_app_name_in_cards = true;
-        cfg.clipboard.separate_clear_all = true;
         if let Ok(mut current) = CONFIG.write() {
             *current = cfg.clone();
         }
@@ -2884,27 +2598,6 @@ pub(crate) fn settings_state_sync_smoke_runner() -> bool {
             ))
         });
 
-        let refreshed_cfg = cfg;
-        // The "separate clear all" switch must follow a config reload in both directions while
-        // the window stays open: the reload path in apply_config_change re-reads the switch
-        // (the picker header relayout rides the same flag), so an open window never shows a
-        // stale value after a config-file edit or defaults restore.
-        let clear_switch_after_reload = |before: &Config, after: Config| -> Option<isize> {
-            if let Ok(mut current) = CONFIG.write() {
-                *current = after.clone();
-            }
-            apply_config_change(before, &after, ConfigChangeSource::Reload);
-            with_settings_ui(|ui| {
-                ui.as_ref()
-                    .map(|u| msg_send![u.clipboard_separate_clear_all, state])
-            })
-        };
-        let mut reloaded_off = refreshed_cfg.clone();
-        reloaded_off.clipboard.separate_clear_all = false;
-        let switch_off = clear_switch_after_reload(&refreshed_cfg, reloaded_off.clone());
-        let mut reloaded_on = reloaded_off.clone();
-        reloaded_on.clipboard.separate_clear_all = true;
-        let switch_on = clear_switch_after_reload(&reloaded_off, reloaded_on);
         hide_settings();
 
         let rebuilt_matches = states
@@ -2914,16 +2607,10 @@ pub(crate) fn settings_state_sync_smoke_runner() -> bool {
                 1isize,
                 1isize,
             ));
-        let switch_follows_reload = switch_off == Some(0) && switch_on == Some(1);
         if !rebuilt_matches {
             log_info!("[smoke-settings-state-sync] rebuilt control state mismatch: {states:?}");
         }
-        if !switch_follows_reload {
-            log_info!(
-                "[smoke-settings-state-sync] separate-clear-all switch mismatch: off={switch_off:?} on={switch_on:?}"
-            );
-        }
-        rebuilt_matches && switch_follows_reload
+        rebuilt_matches
     }
 }
 
@@ -3767,6 +3454,7 @@ fn create_settings_window_for(existing_window: Option<*mut AnyObject>) {
             card_text_size_value_label: std::ptr::null_mut(),
             clipboard_image_rows: std::ptr::null_mut(),
             clipboard_image_rows_value_label: std::ptr::null_mut(),
+            clipboard_history_count_value: std::ptr::null_mut(),
             status_bar_text_size: std::ptr::null_mut(),
             status_bar_text_size_value_label: std::ptr::null_mut(),
             show_footer_title: std::ptr::null_mut(),

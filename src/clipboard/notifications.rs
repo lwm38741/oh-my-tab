@@ -1934,13 +1934,7 @@ unsafe fn set_search_clear_button_visible(visible: bool) {
 /// Cmd+F: focus the always-visible footer search field directly.
 pub(super) extern "C" fn toggle_picker_search(_self: *mut c_void, _cmd: Sel, _sender: *mut c_void) {
     callback_guard::void("toggle_picker_search", || {
-        unsafe {
-            if let Some(field) = *SEARCH_FIELD.lock().unwrap() {
-                if let Some(window) = *PICKER_WINDOW.lock().unwrap() {
-                    let _: bool = msg_send![window.0, makeFirstResponder: field.0];
-                }
-            }
-        }
+        unsafe { super::detail::focus_picker_search() };
     });
 }
 
@@ -2006,28 +2000,10 @@ extern "C" fn search_field_changed(_self: *mut c_void, _cmd: Sel, note: *mut c_v
     });
 }
 
-/// NSSearchField's Esc (cancelOperation:): a query gets cleared and the full list restored
-/// (scheme A, level one); with no query the picker closes (level two).
+/// NSSearchField's Esc uses the same action order as an Esc from the list.
 pub(super) extern "C" fn search_field_cancel(_self: *mut c_void, _cmd: Sel) {
     callback_guard::void("search_field_cancel", || {
-        // Esc while editing: collapse the footer search back to its icon (clearing the query) and
-        // hand the list its keyboard focus back. The picker stays open.
-        if crate::clipboard::search_expanded() {
-            clear_search();
-            crate::clipboard::set_search_expanded(false);
-            unsafe {
-                super::detail::apply_search_visibility();
-                rebuild_rows();
-                if let (Some(container), Some(window)) = (
-                    *PICKER_CONTENT_PARENT.lock().unwrap(),
-                    *PICKER_WINDOW.lock().unwrap(),
-                ) {
-                    let _: bool = msg_send![window.0, makeFirstResponder: container.0];
-                }
-            }
-            return;
-        }
-        unsafe { hide_picker() };
+        unsafe { super::detail::handle_picker_escape(true) };
     });
 }
 
@@ -2212,6 +2188,10 @@ pub(super) extern "C" fn search_field_do_command(
     command_selector: Sel,
 ) -> bool {
     callback_guard::bool("search_field_do_command", true, || {
+        if command_selector == sel!(cancelOperation:) {
+            unsafe { super::detail::handle_picker_escape(true) };
+            return true;
+        }
         if command_selector != sel!(moveDown:) && command_selector != sel!(moveUp:) {
             return false;
         }

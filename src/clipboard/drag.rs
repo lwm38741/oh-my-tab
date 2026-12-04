@@ -483,9 +483,8 @@ pub(super) unsafe fn install_drag_surface(content_parent: *mut AnyObject) {
 
 /// Put the surface back on top after a content rebuild.
 ///
-/// Only the footer is rebuilt in place (a locale or text-size change replaces the whole view), and
-/// `build_footer` appends the new footer to the content parent -- which would leave it ABOVE the
-/// surface and silently turn the footer's blank area non-draggable. `addSubview:positioned:relativeTo:`
+/// The toolbar is rebuilt in place. Appending it would leave it above the drag surface and
+/// silently turn the toolbar's blank area non-draggable. `addSubview:positioned:relativeTo:`
 /// with `NSWindowAbove` and a nil relative view puts the existing subview back at the top of the
 /// sibling list; the scroll view's rows rebuild inside the scroll view and never reorder these
 /// siblings.

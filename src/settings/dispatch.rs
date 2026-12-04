@@ -259,23 +259,6 @@ pub(super) fn refresh_clipboard_shortcut_record_control() {
     set_clipboard_shortcut_recording_ui(recording, None);
 }
 
-/// Re-read the "separate clear all" switch from CONFIG. A config reload (file edit, defaults
-/// restore) can flip the field while the settings window stays open; without this the switch
-/// shows the old value while the picker header already follows the new one.
-pub(super) fn refresh_clipboard_separate_clear_all_switch_from_config() {
-    let on = CONFIG.read().unwrap().clipboard.separate_clear_all;
-    with_settings_ui(|ui| {
-        if let Some(u) = ui.as_ref() {
-            unsafe {
-                let _: () = msg_send![
-                    u.clipboard_separate_clear_all,
-                    setState: if on { 1isize } else { 0isize }
-                ];
-            }
-        }
-    });
-}
-
 /// Re-read the numeric entry limit from CONFIG. The field's own edits are drafts (shown as typed,
 /// and a reload must not overwrite them); a config reload, an import or a defaults restore can move
 /// the committed limit while the settings window stays open, and without this the page keeps
@@ -1171,7 +1154,6 @@ pub(super) unsafe fn update_mouse_controls_enabled(ui: &SettingsUi) {
             SettingsRow::set_enabled_with_tooltip(ctrl, false, &virtual_tooltip);
         }
     }
-    update_mapping_controls_enabled(ui);
 }
 
 unsafe fn update_smooth_controls_enabled(ui: &SettingsUi) {
@@ -1444,7 +1426,6 @@ pub(super) unsafe fn update_clipboard_controls_enabled(ui: &SettingsUi) {
         ui.clipboard_shortcut,
         ui.clipboard_picker_placement,
         ui.clipboard_clear_on_quit,
-        ui.clipboard_separate_clear_all,
         ui.clipboard_show_source_app,
         ui.clipboard_move_used_to_top,
         ui.clipboard_delete_after_paste,
@@ -1993,14 +1974,6 @@ pub(crate) extern "C" fn handle_device_changed(_self: *mut c_void, _cmd: Sel, se
                     update_mode_dependent_visibility(u);
                     update_pointer_accel_visibility(u);
                     super::note_mouse_page_materialized_after_direct_fill();
-                    // Device switch: reload the in-edit mappings from the new device's own profile.
-                    let dev = current_selected_device();
-                    let prof_idx = find_profile_index(&cfg, dev);
-                    *MAPPING_EDITS.lock().unwrap() = prof_idx
-                        .map(|i| cfg.mouse.profiles[i].button_mappings.clone())
-                        .unwrap_or_default();
-
-                    render_mapping_rows_locked(u);
                 }
             });
         }
