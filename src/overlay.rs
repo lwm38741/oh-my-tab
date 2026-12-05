@@ -380,7 +380,7 @@ pub(crate) use footer_settings::{
 pub(crate) use panel_keys::smoke_panel_key_equivalent;
 pub(crate) use panel_keys::{
     clear_sticky, is_sticky, on_panel_action_refresh, overlay_window_perform_key_equivalent,
-    publish_panel_snapshot, take_action_focus,
+    publish_panel_snapshot, run_dispatched_action, take_action_focus,
 };
 
 use card_close::*;

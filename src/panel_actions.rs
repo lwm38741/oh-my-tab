@@ -1,10 +1,7 @@
 //! In-overlay action keys: ⌘W / ⌘M / ⌘H / ⌘Q acting on the HIGHLIGHTED card.
 //!
-//! This module is a leaf on purpose. Two very different threads need the same answer: the binding
-//! engine's session tap (which must decide whether a press belongs to the panel or to a user
-//! binding) and the AppKit main thread (which actually performs the action). Neither may read the
-//! other's state, so the main thread publishes one immutable snapshot here and the tap only
-//! queries it -- the same shape as `key_bindings::engine::SELF_FRONTMOST`.
+//! The switcher's session tap claims a press using an immutable snapshot published by the AppKit
+//! main thread. Claimed key events are swallowed and the overlay performs the captured action.
 //!
 //! Contract, settled with the user and the design review:
 //! * **Command is required in every trigger mode.** An Option+Tab or Control+Tab user keeps holding
@@ -392,26 +389,27 @@ pub(crate) fn claims_any() -> bool {
 pub(crate) enum ClaimDecision {
     /// Not ours: the caller runs its ordinary binding logic.
     NotClaimed,
-    /// The panel owns this key: hand the event through and let AppKit deliver it to the panel.
-    PassThrough,
+    /// The panel owns this key and captured an action for dispatch.
+    Claimed(PendingAction),
     /// The panel owns this key and this is a repeat: swallow it, so one press is one action.
     SwallowRepeat,
 }
 
-/// The tap's decision for a press, given whether the binding engine had already swallowed the key.
+/// The tap's decision for a press, given whether the switcher may accept new action chords.
 ///
 /// Ownership is decided ONCE per physical press:
-///  * `binding_already_swallowed`: a key a binding took first is never retroactively reassigned.
+///  * A modifier release awaiting the main thread blocks fresh claims only.
 ///  * already in `HELD_KEYS`: a repeat of a held key stays owned WITHOUT re-checking eligibility.
 ///    Re-deciding here was the defect the review found -- switching a switch off mid-hold let the
 ///    repeats leak back to the frontmost app.
 ///  * otherwise the current snapshot decides, and the action is captured for the main thread.
-pub(crate) fn decide_press(
+pub(crate) fn claim_press(
     keycode: u16,
     flags: u32,
-    binding_already_swallowed: bool,
+    block_new_claim: bool,
     autorepeat: bool,
 ) -> ClaimDecision {
+    let generation = session();
     // An autorepeat that never established ownership is NOT a new press: it must not be able to
     // create a claim, or a repeat arriving after a session ended would run an action nobody asked
     // for. Repeats only ever answer for a hold that was already claimed.
@@ -435,7 +433,7 @@ pub(crate) fn decide_press(
             // A second real press without a release: one hold, one action.
             return ClaimDecision::SwallowRepeat;
         }
-        if binding_already_swallowed {
+        if block_new_claim {
             return ClaimDecision::NotClaimed;
         }
         if !claims_any() {
@@ -447,19 +445,14 @@ pub(crate) fn decide_press(
         held.insert(keycode);
         action
     };
-    // One record per claimed press: two presses that both reach the tap before the main thread
-    // drains them must each keep their own action.
-    if let Ok(mut pending) = PENDING_ACTIONS.lock() {
-        pending.entry(keycode).or_default().push(PendingAction {
-            action,
-            session: session(),
-        });
-    }
-    ClaimDecision::PassThrough
+    ClaimDecision::Claimed(PendingAction {
+        action,
+        session: generation,
+    })
 }
 
-/// The tap's decision for a release. `true` means the panel owned the key and the caller must let
-/// the release through and skip its own release handling.
+/// The tap's decision for a release. `true` means the panel owned the key and the release belongs
+/// to that same physical press.
 ///
 /// The held record goes, but `PENDING_ACTIONS` is NOT touched: the queued key-down may still be
 /// waiting for the main thread, and dropping its action here is what allowed a quick Cmd+Q to fall
@@ -492,23 +485,20 @@ pub(crate) enum PendingOutcome {
 /// second must be swallowed. Collapsing them into one `None` made the cancelled case fall through
 /// to the app.
 pub(crate) fn take_pending_action(keycode: u16) -> PendingOutcome {
-    let record = {
-        let mut queued = match PENDING_ACTIONS.lock() {
-            Ok(queued) => queued,
-            Err(_) => return PendingOutcome::NotOurs,
-        };
-        let Some(records) = queued.get_mut(&keycode) else {
-            return PendingOutcome::NotOurs;
-        };
-        if records.is_empty() {
-            return PendingOutcome::NotOurs;
-        }
-        let record = records.remove(0);
-        if records.is_empty() {
-            queued.remove(&keycode);
-        }
-        record
-    };
+    pop_pending_action(keycode).map_or(PendingOutcome::NotOurs, validate_pending_action)
+}
+
+fn pop_pending_action(keycode: u16) -> Option<PendingAction> {
+    let mut queued = PENDING_ACTIONS.lock().ok()?;
+    let records = queued.get_mut(&keycode)?;
+    let record = records.remove(0);
+    if records.is_empty() {
+        queued.remove(&keycode);
+    }
+    Some(record)
+}
+
+pub(crate) fn validate_pending_action(record: PendingAction) -> PendingOutcome {
     if record.session != session() {
         log_debug!(
             "[panel] queued {:?} cancelled: it belonged to an earlier session",
@@ -516,7 +506,8 @@ pub(crate) fn take_pending_action(keycode: u16) -> PendingOutcome {
         );
         return PendingOutcome::Cancelled;
     }
-    if !snapshot().keymap.is_enabled(record.action) {
+    let current = snapshot();
+    if !current.visible || !current.keymap.is_enabled(record.action) {
         log_debug!(
             "[panel] queued {:?} cancelled: its switch is off now",
             record.action
@@ -526,7 +517,8 @@ pub(crate) fn take_pending_action(keycode: u16) -> PendingOutcome {
     PendingOutcome::Run(record.action)
 }
 
-/// Whether `keycode` has any queued action. The tap-side clipboard interception uses this.
+/// Whether `keycode` has any queued action.
+#[cfg(test)]
 pub(crate) fn has_pending_action(keycode: u16) -> bool {
     PENDING_ACTIONS
         .lock()
@@ -578,6 +570,31 @@ pub(crate) fn clear_claims() {
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    fn decide_press(
+        keycode: u16,
+        flags: u32,
+        already_swallowed: bool,
+        autorepeat: bool,
+    ) -> ClaimDecision {
+        let decision = claim_press(keycode, flags, already_swallowed, autorepeat);
+        if let ClaimDecision::Claimed(record) = decision {
+            PENDING_ACTIONS
+                .lock()
+                .unwrap()
+                .entry(keycode)
+                .or_default()
+                .push(record);
+        }
+        decision
+    }
+
+    fn claimed(action: PanelAction) -> ClaimDecision {
+        ClaimDecision::Claimed(PendingAction {
+            action,
+            session: session(),
+        })
+    }
 
     /// These tests exercise ONE process-wide snapshot and claim record, so they must not run
     /// concurrently: cargo runs test functions in parallel threads by default, and two tests
@@ -740,7 +757,7 @@ mod tests {
         publish(snapshot_visible(false));
         assert_eq!(
             decide_press(13, FLAG_COMMAND as u32, false, false),
-            ClaimDecision::PassThrough
+            claimed(PanelAction::Close)
         );
         publish(PanelSnapshot::new(true, false, PanelKeymap::default()));
         assert_eq!(
@@ -753,15 +770,102 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_that_swallowed_the_key_first_keeps_it() {
+    fn a_blocked_fresh_key_is_not_claimed() {
         let _guard = state_lock();
         clear_claims();
         publish(snapshot_visible(false));
         assert_eq!(
             decide_press(13, FLAG_COMMAND as u32, true, false),
             ClaimDecision::NotClaimed,
-            "a key a binding took first is never reassigned to the panel"
+            "an action blocked by the caller must pass through"
         );
+        clear_claims();
+    }
+
+    #[test]
+    fn switcher_event_tap_claims_all_four_panel_chords() {
+        use crate::event_tap::keyboard::{EVENT_KEY_DOWN, EVENT_KEY_UP, FIELD_AUTOREPEAT};
+        use crate::event_tap::{
+            CGEventCreateKeyboardEvent, CGEventSetFlags, CGEventSetIntegerValueField,
+        };
+        let _guard = state_lock();
+        clear_claims();
+        let dispatched = std::cell::RefCell::new(Vec::new());
+        let release = crate::event_monitor::ReleaseBarrier::default();
+        let send = |keycode, event_type, autorepeat| unsafe {
+            let event =
+                CGEventCreateKeyboardEvent(std::ptr::null(), keycode, event_type == EVENT_KEY_DOWN);
+            assert!(!event.is_null());
+            CGEventSetFlags(event, FLAG_COMMAND);
+            if autorepeat {
+                CGEventSetIntegerValueField(event, FIELD_AUTOREPEAT, 1);
+            }
+            let swallowed =
+                crate::event_monitor::route_keyboard_event(event_type, event, &release, |event| {
+                    dispatched.borrow_mut().push(event);
+                })
+                .is_null();
+            crate::ffi::CFRelease(event.cast_const());
+            swallowed
+        };
+        let take = || {
+            let events = dispatched.take();
+            let [crate::event_monitor::GlobalEvent::PanelAction(record)] = events.as_slice() else {
+                panic!("expected exactly one dispatched action, got {events:?}");
+            };
+            validate_pending_action(*record)
+        };
+
+        publish(snapshot_visible(false));
+        for action in PanelAction::ALL {
+            let key = action.ansi_keycode();
+            assert!(
+                send(key, EVENT_KEY_DOWN, false),
+                "the claimed press must not reach the foreground application"
+            );
+            assert_eq!(take(), PendingOutcome::Run(action));
+            assert!(
+                send(key, EVENT_KEY_DOWN, true),
+                "one action per physical press"
+            );
+            assert!(send(key, EVENT_KEY_UP, false));
+            assert!(send(key, EVENT_KEY_DOWN, false));
+            assert!(send(key, EVENT_KEY_UP, false));
+            assert_eq!(take(), PendingOutcome::Run(action));
+        }
+
+        let close = PanelAction::Close.ansi_keycode();
+        let quit = PanelAction::Quit.ansi_keycode();
+        assert!(send(close, EVENT_KEY_DOWN, false));
+        let first_release = release.begin();
+        let next_release = release.begin();
+        assert!(send(close, EVENT_KEY_DOWN, true));
+        assert!(send(close, EVENT_KEY_UP, false));
+        assert_eq!(take(), PendingOutcome::Run(PanelAction::Close));
+        assert!(
+            !send(quit, EVENT_KEY_DOWN, false),
+            "release blocks a fresh quit"
+        );
+        release.resolve(first_release);
+        assert!(
+            !send(quit, EVENT_KEY_DOWN, false),
+            "a later release is still unresolved"
+        );
+        release.resolve(next_release);
+        assert!(
+            send(quit, EVENT_KEY_DOWN, false),
+            "a still-visible panel can claim again"
+        );
+        assert!(send(quit, EVENT_KEY_UP, false));
+        assert_eq!(take(), PendingOutcome::Run(PanelAction::Quit));
+
+        publish(PanelSnapshot::new(false, false, keymap_all()));
+        assert!(!send(
+            PanelAction::Quit.ansi_keycode(),
+            EVENT_KEY_DOWN,
+            false
+        ));
+        assert!(dispatched.borrow().is_empty());
         clear_claims();
     }
 
@@ -774,7 +878,7 @@ mod tests {
         publish(snapshot_visible(false));
         assert_eq!(
             decide_press(12, FLAG_COMMAND as u32, false, false),
-            ClaimDecision::PassThrough
+            claimed(PanelAction::Quit)
         );
         assert!(decide_release(12), "the release is ours");
         assert!(
@@ -837,7 +941,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 decide_press(12, FLAG_COMMAND as u32, false, false),
-                ClaimDecision::PassThrough
+                claimed(PanelAction::Quit)
             );
             assert!(decide_release(12));
         }
@@ -903,13 +1007,13 @@ mod tests {
         publish(snapshot_visible(false));
         assert_eq!(
             decide_press(13, FLAG_COMMAND as u32, false, false),
-            ClaimDecision::PassThrough
+            claimed(PanelAction::Close)
         );
         clear_claims();
         // After the hard stop the same key must be able to establish a fresh claim.
         assert_eq!(
             decide_press(13, FLAG_COMMAND as u32, false, false),
-            ClaimDecision::PassThrough,
+            claimed(PanelAction::Close),
             "a key must not be stuck looking held after the tap stopped"
         );
         clear_claims();

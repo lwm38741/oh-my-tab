@@ -173,6 +173,15 @@ unsafe fn overlay_perform_key_equivalent_inner(event: *mut AnyObject) -> bool {
     }
 }
 
+/// Consume an action dispatched by the global tap, before processing modifier release.
+pub(crate) fn run_dispatched_action(record: panel_actions::PendingAction) {
+    if let panel_actions::PendingOutcome::Run(action) =
+        panel_actions::validate_pending_action(record)
+    {
+        unsafe { run_panel_action(action) };
+    }
+}
+
 /// Run one in-panel action against the HIGHLIGHTED card.
 ///
 /// The target (pid, window_id) is captured HERE, at press time: a worker must never hold a card

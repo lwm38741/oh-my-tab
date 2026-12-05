@@ -262,12 +262,17 @@ pub(crate) static MENU_TARGET: MainThreadSlot<Option<ObjPtr>> =
 pub(crate) static MENU_TARGET_DISPATCH: Mutex<Option<CallbackTarget>> = Mutex::new(None);
 const GLOBAL_INPUT_CAPACITY: usize = 32;
 
-/// Bounded aggregate for global input events. Tab presses keep order, release is latched
+enum SwitcherInput {
+    Tab { backward: bool },
+    Action(panel_actions::PendingAction),
+}
+
+/// Bounded aggregate for global input events. Switcher commands keep order, release is latched
 /// separately, and low-value control events use a finite queue so a blocked main thread cannot
 /// cause the CGEventTap backlog to grow without bound.
 struct PendingGlobalInput {
-    tab_steps: VecDeque<bool>,
-    release_pending: bool,
+    switcher_input: VecDeque<SwitcherInput>,
+    release_pending: Option<u64>,
     clipboard_pending: bool,
 }
 
@@ -276,21 +281,32 @@ impl PendingGlobalInput {
         match event {
             GlobalEvent::CmdTabPressed | GlobalEvent::CmdShiftTabPressed => {
                 let backward = matches!(event, GlobalEvent::CmdShiftTabPressed);
-                if self.tab_steps.len() >= GLOBAL_INPUT_CAPACITY {
-                    self.tab_steps.pop_front();
-                    log_debug!("[kbd] coalesced oldest tab step (input queue full)");
-                }
-                self.tab_steps.push_back(backward);
+                self.push_switcher(SwitcherInput::Tab { backward });
             }
-            GlobalEvent::CmdReleased => {
+            GlobalEvent::PanelAction(action) => self.push_switcher(SwitcherInput::Action(action)),
+            GlobalEvent::CmdReleased(sequence) => {
                 // Release must not be dropped: even when presses are coalesced, the main thread
                 // must observe the modifier release.
-                self.release_pending = true;
+                self.release_pending = Some(sequence);
             }
             GlobalEvent::ClipboardToggled => {
                 self.clipboard_pending = true;
             }
         }
+    }
+
+    fn push_switcher(&mut self, input: SwitcherInput) {
+        if self.switcher_input.len() >= GLOBAL_INPUT_CAPACITY {
+            if let SwitcherInput::Action(_) = input {
+                return;
+            }
+            self.switcher_input.pop_front();
+            // A dropped step or action could have changed which window is selected.
+            self.switcher_input
+                .retain(|queued| matches!(queued, SwitcherInput::Tab { .. }));
+            log_debug!("[kbd] coalesced oldest switcher input (input queue full)");
+        }
+        self.switcher_input.push_back(input);
     }
 }
 
@@ -303,8 +319,8 @@ static GLOBAL_INPUT_DRAIN_SCHEDULED: std::sync::atomic::AtomicBool =
 pub(crate) fn enqueue_global_event(event: GlobalEvent) {
     let pending = PENDING_GLOBAL_INPUT.get_or_init(|| {
         Mutex::new(PendingGlobalInput {
-            tab_steps: VecDeque::new(),
-            release_pending: false,
+            switcher_input: VecDeque::new(),
+            release_pending: None,
             clipboard_pending: false,
         })
     });
@@ -432,30 +448,29 @@ fn on_global_input_drain_inner() {
     let Some(pending) = PENDING_GLOBAL_INPUT.get() else {
         return;
     };
-    let (tab_steps, clipboard_pending, release_pending) = {
+    let (switcher_input, clipboard_pending, release_pending) = {
         let mut state = pending.lock().unwrap();
-        let tab_steps = std::mem::take(&mut state.tab_steps);
+        let switcher_input = std::mem::take(&mut state.switcher_input);
         let clipboard_pending = state.clipboard_pending;
         state.clipboard_pending = false;
-        let release_pending = state.release_pending;
-        state.release_pending = false;
+        let release_pending = state.release_pending.take();
         GLOBAL_INPUT_DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::Release);
-        (tab_steps, clipboard_pending, release_pending)
+        (switcher_input, clipboard_pending, release_pending)
     };
 
-    for backward in tab_steps {
-        if backward {
-            on_cmd_shift_tab_pressed(
+    for input in switcher_input {
+        match input {
+            SwitcherInput::Tab { backward: true } => on_cmd_shift_tab_pressed(
                 std::ptr::null_mut(),
                 sel!(handleCmdShiftTabPressed:),
                 std::ptr::null_mut(),
-            );
-        } else {
-            on_cmd_tab_pressed(
+            ),
+            SwitcherInput::Tab { backward: false } => on_cmd_tab_pressed(
                 std::ptr::null_mut(),
                 sel!(handleCmdTabPressed:),
                 std::ptr::null_mut(),
-            );
+            ),
+            SwitcherInput::Action(action) => overlay::run_dispatched_action(action),
         }
     }
     if clipboard_pending {
@@ -465,17 +480,20 @@ fn on_global_input_drain_inner() {
             std::ptr::null_mut(),
         );
     }
-    if release_pending {
+    if let Some(sequence) = release_pending {
         on_cmd_released(
             std::ptr::null_mut(),
             sel!(handleCmdReleased:),
             std::ptr::null_mut(),
         );
+        event_monitor::SWITCHER_RELEASE.resolve(sequence);
     }
 
     let has_pending = {
         let state = pending.lock().unwrap();
-        !state.tab_steps.is_empty() || state.clipboard_pending || state.release_pending
+        !state.switcher_input.is_empty()
+            || state.clipboard_pending
+            || state.release_pending.is_some()
     };
     if !has_pending {
         return;

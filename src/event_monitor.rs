@@ -3,6 +3,7 @@
 //! this module keeps only the keyboard-shortcut matching logic and the GlobalEvent enum.
 
 use crate::event_tap::{self, tap_location, tap_options, tap_placement};
+use crate::panel_actions::{self, ClaimDecision};
 use crate::{log_debug, log_info};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,14 +14,42 @@ use std::time::{Duration, Instant};
 pub enum GlobalEvent {
     CmdTabPressed,
     CmdShiftTabPressed,
-    CmdReleased,
+    PanelAction(panel_actions::PendingAction),
+    CmdReleased(u64),
     ClipboardToggled,
 }
+
+/// Keep fresh action chords out of a switcher session whose modifier release is awaiting AppKit.
+#[derive(Default)]
+pub(super) struct ReleaseBarrier {
+    submitted: AtomicU64,
+    resolved: AtomicU64,
+}
+
+impl ReleaseBarrier {
+    pub(super) fn begin(&self) -> u64 {
+        self.submitted
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn blocks_new_claims(&self) -> bool {
+        let resolved = self.resolved.load(Ordering::Acquire);
+        self.submitted.load(Ordering::Acquire) != resolved
+    }
+
+    pub(super) fn resolve(&self, sequence: u64) {
+        self.resolved.store(sequence, Ordering::Release);
+    }
+}
+
+pub(super) static SWITCHER_RELEASE: LazyLock<ReleaseBarrier> =
+    LazyLock::new(ReleaseBarrier::default);
 
 // keyboard constants used by the window switcher
 use crate::event_tap::keyboard::{
     EVENT_FLAGS_CHANGED as K_CG_EVENT_FLAGS_CHANGED, EVENT_KEY_DOWN as K_CG_EVENT_KEY_DOWN,
-    FIELD_AUTOREPEAT as K_CG_KEYBOARD_EVENT_AUTOREPEAT,
+    EVENT_KEY_UP as K_CG_EVENT_KEY_UP, FIELD_AUTOREPEAT as K_CG_KEYBOARD_EVENT_AUTOREPEAT,
     FIELD_KEYCODE as K_CG_KEYBOARD_EVENT_KEYCODE, FLAG_COMMAND as K_CG_EVENT_FLAG_MASK_COMMAND,
     FLAG_CONTROL as K_CG_EVENT_FLAG_MASK_CONTROL, FLAG_OPTION as K_CG_EVENT_FLAG_MASK_ALTERNATE,
     FLAG_SHIFT as K_CG_EVENT_FLAG_MASK_SHIFT, VK_TAB as K_VK_TAB, VK_V as K_VK_V,
@@ -194,12 +223,30 @@ unsafe fn event_tap_callback_inner(
         return event;
     }
 
+    route_keyboard_event(
+        event_type,
+        event,
+        &SWITCHER_RELEASE,
+        crate::enqueue_global_event,
+    )
+}
+
+pub(super) unsafe fn route_keyboard_event(
+    event_type: crate::event_tap::CGEventType,
+    event: crate::event_tap::CGEventRef,
+    release: &ReleaseBarrier,
+    mut enqueue: impl FnMut(GlobalEvent),
+) -> crate::event_tap::CGEventRef {
     match event_type {
         K_CG_EVENT_KEY_DOWN => {
             let keycode =
                 crate::event_tap::CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE)
                     as u16;
             let flags = crate::event_tap::CGEventGetFlags(event);
+            let autorepeat = crate::event_tap::CGEventGetIntegerValueField(
+                event,
+                K_CG_KEYBOARD_EVENT_AUTOREPEAT,
+            ) != 0;
 
             // Privacy: debug logs never record the user's keystrokes -- any key other than
             // Tab / Command / Option is logged as plain "Other" (no keycode, no flags), so
@@ -223,10 +270,6 @@ unsafe fn event_tap_callback_inner(
                     );
                     return event;
                 }
-                let autorepeat = crate::event_tap::CGEventGetIntegerValueField(
-                    event,
-                    K_CG_KEYBOARD_EVENT_AUTOREPEAT,
-                ) != 0;
                 let now_ms = TAB_REPEAT_EPOCH.elapsed().as_millis() as u64;
                 let since_last_step =
                     tab_repeat_elapsed(TAB_REPEAT_LAST_STEP_MS.load(Ordering::Relaxed), now_ms);
@@ -255,16 +298,24 @@ unsafe fn event_tap_callback_inner(
                     arm_tab_repeat_cadence();
                 }
                 TAB_PRESSED.store(true, Ordering::SeqCst);
-                crate::enqueue_global_event(switcher_tab_event(flags));
+                enqueue(switcher_tab_event(flags));
                 return std::ptr::null_mut();
             }
-            // A key the panel already claimed belongs to the overlay (its own ⌘W/M/H/Q). The
-            // clipboard interception sits in its own tap and must not swallow that chord: the
-            // binding engine runs first (installed later at HEAD_INSERT) and records the claim, so
-            // this tap defers to it. Without this, a clipboard chord set to ⌘W would make the
-            // panel's own key unreachable.
-            if crate::panel_actions::has_pending_action(keycode) {
-                return event;
+            // Claim before the clipboard shortcut so the visible switcher owns its action chords.
+            // The panel can be nonactivating while another application owns the keyboard.
+            // Consume the physical key and dispatch the captured action to our main thread.
+            match panel_actions::claim_press(
+                keycode,
+                flags as u32,
+                release.blocks_new_claims(),
+                autorepeat,
+            ) {
+                ClaimDecision::Claimed(action) => {
+                    enqueue(GlobalEvent::PanelAction(action));
+                    return std::ptr::null_mut();
+                }
+                ClaimDecision::SwallowRepeat => return std::ptr::null_mut(),
+                ClaimDecision::NotClaimed => {}
             }
             if clipboard_shortcut_matches(keycode, flags) {
                 // Side-button mappings that synthesize this chord intentionally loop back through
@@ -274,9 +325,17 @@ unsafe fn event_tap_callback_inner(
                     log_debug!("[kbd] clipboard shortcut passthrough (clipboard disabled)");
                 } else {
                     log_debug!("[kbd] clipboard shortcut pressed");
-                    crate::enqueue_global_event(GlobalEvent::ClipboardToggled);
+                    enqueue(GlobalEvent::ClipboardToggled);
                     return std::ptr::null_mut();
                 }
+            }
+        }
+        K_CG_EVENT_KEY_UP => {
+            let keycode =
+                crate::event_tap::CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE)
+                    as u16;
+            if panel_actions::decide_release(keycode) {
+                return std::ptr::null_mut();
             }
         }
         K_CG_EVENT_FLAGS_CHANGED => {
@@ -296,7 +355,7 @@ unsafe fn event_tap_callback_inner(
                     switcher_modifier_name(),
                     changed_key
                 );
-                crate::enqueue_global_event(GlobalEvent::CmdReleased);
+                enqueue(GlobalEvent::CmdReleased(release.begin()));
             }
         }
         _ => {}
@@ -323,8 +382,9 @@ pub fn start() {
     if !crate::input_monitor::taps_allowed() {
         return;
     }
-    let mask: crate::event_tap::CGEventMask =
-        (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
+    let mask: crate::event_tap::CGEventMask = (1u64 << K_CG_EVENT_KEY_DOWN)
+        | (1u64 << K_CG_EVENT_KEY_UP)
+        | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
 
     let mut thread = TAP_THREAD.lock().unwrap();
     if thread.as_ref().is_some_and(|handle| !handle.is_finished()) {
@@ -370,6 +430,8 @@ pub(crate) fn tap_is_active() -> bool {
 pub(crate) fn stop() {
     TAP_ACTIVE.store(false, Ordering::SeqCst);
     TAP_CONTROL.stop();
+    panel_actions::end_session();
+    panel_actions::clear_held();
 }
 
 #[cfg(test)]
