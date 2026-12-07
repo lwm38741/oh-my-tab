@@ -2938,13 +2938,11 @@ mod tests {
         assert_eq!(h[0].source_key, "com.google.Chrome");
     }
     #[test]
-    fn record_keeps_the_source_and_pin_moves_preserve_it() {
-        use super::pin_entry;
-        // The source travels with the entry: pin/move operations preserve it.
+    fn favoriting_preserves_the_recorded_source() {
         let mut h = Vec::new();
         super::record_text(&mut h, "A", "Safari", "com.apple.Safari", 50);
         super::record_text(&mut h, "B", "Chrome", "com.google.Chrome", 50);
-        pin_entry(&mut h, 0);
+        super::toggle_pin_on(&mut h, 0);
         assert_eq!(h[0].text, "B");
         assert_eq!(h[0].source_app, "Chrome");
         assert_eq!(h[0].source_key, "com.google.Chrome");
@@ -3685,23 +3683,20 @@ mod tests {
         assert!(cache_read_image(hash).is_some());
     }
     #[test]
-    fn restore_respects_pinned_boundary_and_deduplicates() {
-        use super::{remove_entry_for_undo, restore_entry_at};
-        let mut pinned = entry("pinned");
-        pinned.pinned = true;
-        let mut history = vec![pinned.clone(), entry("newest")];
-        let unpinned = history.pop().unwrap();
-        let (index, inserted) = restore_entry_at(&mut history, unpinned.clone(), 0);
-        assert!(inserted);
-        assert_eq!(index, 1, "unpinned entries must stay below pinned entries");
-        let (duplicate_index, duplicate_inserted) = restore_entry_at(&mut history, unpinned, 0);
-        assert_eq!(duplicate_index, 1);
-        assert!(!duplicate_inserted);
-        assert_eq!(history.len(), 2);
-        let deleted = remove_entry_for_undo(&mut history, 0).unwrap();
-        let (pinned_index, pinned_inserted) = restore_entry_at(&mut history, deleted, 99);
-        assert!(pinned_inserted);
-        assert_eq!(pinned_index, 0);
+    fn restore_respects_copy_time_and_deduplicates() {
+        use super::restore_entry_at;
+        let mut favorite = entry_at("favorite", Some(10));
+        favorite.pinned = true;
+        let mut history = vec![entry_at("new", Some(20))];
+        assert_eq!(
+            restore_entry_at(&mut history, favorite.clone(), 0),
+            (1, true)
+        );
+        assert_eq!(restore_entry_at(&mut history, favorite, 0), (1, false));
+        assert_eq!(texts(&history), vec!["new", "favorite"]);
+        let tied = entry_at("same second", Some(10));
+        assert_eq!(restore_entry_at(&mut history, tied, 1), (1, true));
+        assert_eq!(texts(&history), vec!["new", "same second", "favorite"]);
     }
     #[test]
     fn clear_scope_keeps_pinned_only_when_requested() {
@@ -5124,27 +5119,17 @@ mod tests {
         const { assert!(THUMB_H <= ROW_H) };
     }
     #[test]
-    fn duplicate_pinned_entry_stays_pinned_and_moves_to_pin_top() {
-        use super::pin_entry;
-        // After pinning B, re-copying B keeps it pinned and moves it to the top of the
-        // pinned block.
+    fn recopy_keeps_the_favorite_flag_but_uses_normal_recency() {
         let mut h = Vec::new();
-        record_text(&mut h, "A", 50);
-        record_text(&mut h, "B", 50);
-        pin_entry(&mut h, 0); // pin B
-        record_text(&mut h, "C", 50);
-        record_text(&mut h, "D", 50);
-        // Now: B (pinned) D C A (new entries land after the pinned block, newest first).
-        assert_eq!(texts(&h), vec!["B", "D", "C", "A"]);
-        // Copying B keeps it pinned at the top of the pinned block (order unchanged).
-        record_text(&mut h, "B", 50);
+        record_text(&mut h, "old favorite", 50);
+        super::toggle_pin_on(&mut h, 0);
+        record_text(&mut h, "recent", 50);
+        record_text(&mut h, "old favorite", 50);
+        assert_eq!(texts(&h), vec!["old favorite", "recent"]);
         assert!(h[0].pinned);
-        assert_eq!(texts(&h), vec!["B", "D", "C", "A"]);
-        // Copying A moves it to the top of the unpinned block (D is newer than C, so it
-        // stays before C).
-        record_text(&mut h, "A", 50);
-        assert_eq!(texts(&h), vec!["B", "A", "D", "C"]);
-        assert!(!h[1].pinned);
+        record_text(&mut h, "recent", 50);
+        assert_eq!(texts(&h), vec!["recent", "old favorite"]);
+        assert!(h[1].pinned);
     }
     #[test]
     fn newest_goes_first() {
@@ -5171,40 +5156,17 @@ mod tests {
         assert!(h.is_empty());
     }
     #[test]
-    fn pinned_entries_stay_on_top_of_new_records() {
-        use super::{pin_entry, unpin_entry};
-        // After pinning B, a new copy of C lands after the pinned block (B stays on top).
+    fn favorites_stay_in_copy_order_when_new_items_arrive() {
         let mut h = Vec::new();
-        record_text(&mut h, "A", 50);
-        record_text(&mut h, "B", 50);
-        pin_entry(&mut h, 0); // pin B
-        assert!(h[0].pinned);
-        record_text(&mut h, "C", 50);
-        assert_eq!(texts(&h), vec!["B", "C", "A"]);
-        // Unpinning B moves it to the top of the unpinned block.
-        unpin_entry(&mut h, 0);
-        assert!(!h[0].pinned);
-        assert_eq!(texts(&h), vec!["B", "C", "A"]);
-        // A new copy of D lands before B.
-        record_text(&mut h, "D", 50);
-        assert_eq!(texts(&h), vec!["D", "B", "C", "A"]);
-    }
-    #[test]
-    fn pin_moves_entry_to_top_and_is_idempotent() {
-        use super::pin_entry;
-        let mut h = Vec::new();
-        record_text(&mut h, "A", 50);
-        record_text(&mut h, "B", 50);
-        record_text(&mut h, "C", 50);
-        pin_entry(&mut h, 2); // pin A
-        assert_eq!(texts(&h), vec!["A", "C", "B"]);
-        assert!(h[0].pinned);
-        // Pinning the same entry again: no change.
-        pin_entry(&mut h, 0);
-        assert_eq!(h.len(), 3);
-        // Out-of-range pin: ignored.
-        pin_entry(&mut h, 99);
-        assert_eq!(h.len(), 3);
+        record_text(&mut h, "old", 50);
+        super::toggle_pin_on(&mut h, 0);
+        record_text(&mut h, "new", 50);
+        assert_eq!(texts(&h), vec!["new", "old"]);
+        assert!(h[1].pinned);
+        assert_eq!(super::visible_indices(&h, "", true), vec![1]);
+        super::toggle_pin_on(&mut h, 1);
+        assert_eq!(texts(&h), vec!["new", "old"]);
+        assert!(super::visible_indices(&h, "", true).is_empty());
     }
     #[test]
     fn delete_entry_removes_by_index_and_ignores_out_of_range() {
@@ -5225,16 +5187,16 @@ mod tests {
     }
     #[test]
     fn delete_pinned_entry_keeps_others_pinned() {
-        use super::{delete_entry, pin_entry};
+        use super::{delete_entry, toggle_pin_on};
         let mut h = Vec::new();
         record_text(&mut h, "A", 50);
         record_text(&mut h, "B", 50);
         record_text(&mut h, "C", 50);
-        pin_entry(&mut h, 0); // pin C
-        pin_entry(&mut h, 1); // pin B
-        assert_eq!(texts(&h), vec!["B", "C", "A"]);
-        // Delete the pinned C: the other pin stays, no hole in the list.
-        delete_entry(&mut h, 1);
+        toggle_pin_on(&mut h, 0); // favorite C
+        toggle_pin_on(&mut h, 1); // favorite B
+        assert_eq!(texts(&h), vec!["C", "B", "A"]);
+        // Delete C: the other favorite stays, with no hole in the list.
+        delete_entry(&mut h, 0);
         assert_eq!(texts(&h), vec!["B", "A"]);
         assert!(h[0].pinned);
         assert!(!h[1].pinned);
@@ -6394,22 +6356,6 @@ mod tests {
         let (ok, idx) = toggle_pin_on(&mut h, 99);
         assert!(!ok);
         assert_eq!(idx, 99);
-    }
-    #[test]
-    fn toggle_pin_on_returns_new_index_for_follow_selection() {
-        // Follow-pin selection locates the entry by its POST-REORDER index; the old index
-        // already points at a different entry after the reorder.
-        use super::{pin_entry, unpin_entry};
-        // With an existing pinned block, a newly pinned entry lands at index 0; unpinning
-        // lands right after the pinned block.
-        let mut h = vec![entry("p1"), entry("u1"), entry("u2")];
-        pin_entry(&mut h, 0); // p1 already pinned
-        assert_eq!(pin_entry(&mut h, 1), 0); // u1 pinned -> index 0
-        assert_eq!(h[0].text, "u1");
-        assert!(h[0].pinned);
-        assert_eq!(unpin_entry(&mut h, 0), 1); // u1 unpinned -> index 1 after the pinned region
-        assert_eq!(h[1].text, "u1");
-        assert!(!h[1].pinned);
     }
     // Runs the real app binary as a subprocess (--smoke-clipboard): AppKit control construction
     // is strictly main-thread-only, so the test harness's worker threads can't build the picker.

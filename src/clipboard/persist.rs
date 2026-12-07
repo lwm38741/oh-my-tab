@@ -1516,7 +1516,7 @@ fn discard_isolation_marker(remaining: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Merge loaded entries into the in-memory history (dedup by kind, pinned first, trim to
+/// Merge loaded entries into the in-memory timeline (dedup by kind, trim to
 /// max_entries), then sweep orphans and rewrite so disk and memory agree.
 fn merge_loaded_entries(entries: Vec<ClipEntry>) {
     let mut hist = CLIP_HISTORY.lock().unwrap();
@@ -1574,7 +1574,7 @@ fn merge_loaded_entries(entries: Vec<ClipEntry>) {
     // The stored order is a timeline, not a pin order: restore it from `copied_at` so records that
     // the old pin semantics lifted to the top fall back to their real time position. Stable, so
     // equal timestamps (and legacy records without one, which sort last) keep their relative order.
-    hist.sort_by(|a, b| b.copied_at.unwrap_or(0).cmp(&a.copied_at.unwrap_or(0)));
+    sort_timeline(&mut hist);
     history_changed |= trim_to_max(&mut hist, max) > 0;
     if history_changed {
         super::bump_history_revision();

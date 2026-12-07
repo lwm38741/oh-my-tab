@@ -3451,12 +3451,11 @@ pub(super) extern "C" fn toggle_pin(_self: *mut c_void, _cmd: Sel, sender: *mut 
         drop(hist);
         save_history();
         unsafe { rebuild_rows() };
-        // Follow-pin setting: select the toggled entry (the POST-REORDER index), then rebuild
-        // once more.
+        // Follow the clicked entry when that setting is enabled and the row is still visible.
         if selection_after_pin(new_h_idx) {
             unsafe { rebuild_rows() };
         }
-        // An open detail panel follows THIS entry to its new display position -- but only when the
+        // An open detail panel follows the clicked entry only when the
         // user's "after pinning" setting lets the selection move at all. "Keep current position"
         // means the highlight stays where it is, and moving the selection here anyway would both
         // override that choice and leave the pane showing one entry while the highlight names
@@ -3482,17 +3481,7 @@ pub(super) extern "C" fn toggle_pin(_self: *mut c_void, _cmd: Sel, sender: *mut 
     });
 }
 
-/// Move the selection after pin/unpin per `clipboard.pin_follow_selection`:
-/// - Follow (true, default): select the toggled entry's NEW display position (pin -> the
-///   top of the list; unpin -> the top of the unpinned block);
-/// - Keep (false): leave it (rebuild_rows only clamps; the selection points at the next
-///   entry, convenient for batch pinning).
-///
-/// Returns whether the selection moved (the caller then rebuilds once more to refresh the
-/// highlight). `new_h_idx` is the entry's POST-REORDER history index (returned by
-/// toggle_pin_on) -- the OLD index already refers to a different entry, so searching the
-/// fresh list with it would land on the old position, i.e. exactly "keep current" (the
-/// follow mode once failed this way).
+/// Select the toggled entry if follow-selection is enabled and the entry is still visible.
 fn selection_after_pin(new_h_idx: usize) -> bool {
     if !CONFIG.read().unwrap().clipboard.pin_follow_selection {
         return false;

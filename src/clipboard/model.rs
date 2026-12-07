@@ -745,30 +745,15 @@ pub(super) unsafe fn image_content_hash(png: &[u8]) -> u64 {
 }
 */
 
-/// The insertion index for a new (unpinned) entry: right after the pinned block.
-pub(super) fn insert_position(history: &[ClipEntry]) -> usize {
-    history.iter().take_while(|e| e.pinned).count()
-}
-
 /// Find an entry's index by text; None when absent.
 pub(super) fn find_by_text(history: &[ClipEntry], text: &str) -> Option<usize> {
     history.iter().position(|e| e.text == text)
 }
 
-/// Move an existing entry to the front, KEEPING its pinned state: pinned entries go to the
-/// top of the pinned block, unpinned ones to the top of the unpinned block (the newest
-/// slot). The list therefore never holds duplicates.
-pub(super) fn move_entry_to_front(history: &mut Vec<ClipEntry>, idx: usize) {
-    if idx >= history.len() {
-        return;
-    }
-    let e = history.remove(idx);
-    let pos = if e.pinned {
-        0
-    } else {
-        insert_position(history)
-    };
-    history.insert(pos, e);
+/// Insert a fresh copy before older entries and earlier copies from the same second.
+fn insert_recent_copy(history: &mut Vec<ClipEntry>, entry: ClipEntry) {
+    let index = history.partition_point(|other| other.copied_at > entry.copied_at);
+    history.insert(index, entry);
 }
 
 /// Identify whether two history entries represent the same restorable item, ignoring
@@ -814,7 +799,7 @@ pub(super) fn remove_entry_for_undo(history: &mut Vec<ClipEntry>, idx: usize) ->
     Some(removed)
 }
 
-/// Restore an entry while respecting the pinned boundary; never insert a duplicate.
+/// Restore an entry by copy time, preserving its original position among timestamp ties.
 pub(super) fn restore_entry_at(
     history: &mut Vec<ClipEntry>,
     entry: ClipEntry,
@@ -826,12 +811,9 @@ pub(super) fn restore_entry_at(
     {
         return (existing, false);
     }
-    let pinned_count = insert_position(history);
-    let pos = if entry.pinned {
-        original_index.min(pinned_count)
-    } else {
-        original_index.max(pinned_count).min(history.len())
-    };
+    let first = history.partition_point(|other| other.copied_at > entry.copied_at);
+    let end = history.partition_point(|other| other.copied_at >= entry.copied_at);
+    let pos = original_index.clamp(first, end);
     history.insert(pos, entry);
     super::bump_history_revision();
     (pos, true)
@@ -965,10 +947,9 @@ pub(super) const CLEAR_ACTION_CLICK_SLACK: f64 = 8.0;
 
 /// Record a new text into the history:
 /// - empty text is ignored
-/// - full-list dedup: an existing text is moved to the front (pinned state kept, see
-///   move_entry_to_front), and its source (name + icon key) is updated to this copy's source
-///   (it is the "latest copy" now)
-/// - a new text is inserted after the pinned block; entries beyond `max` are trimmed
+/// - full-list dedup: an existing text is reinserted with the latest copy time and source,
+///   keeping its favorite flag
+/// - a new text is inserted in copy-time order; entries beyond `max` are trimmed
 ///
 /// Returns whether something was actually recorded.
 pub(super) fn record_text(
@@ -993,13 +974,13 @@ pub(super) fn record_text(
         // A dedup-move = the latest copy: refresh the timestamp so expiry counts from
         // the most recent copy, not the first one.
         history[idx].copied_at = Some(now_secs());
-        move_entry_to_front(history, idx);
+        let entry = history.remove(idx);
+        insert_recent_copy(history, entry);
         super::bump_history_revision();
         return true;
     }
-    let pos = insert_position(history);
-    history.insert(
-        pos,
+    insert_recent_copy(
+        history,
         ClipEntry {
             text: text.to_string(),
             image: None,
@@ -1024,9 +1005,9 @@ pub(super) fn record_text(
 ///
 /// Same rules as record_text:
 /// - an empty preview AND no source path (recording failed) is ignored
-/// - an existing entry (same hash / same path) moves to the front (pinned kept), the
-///   source updates; a file entry's source path also updates to the latest copy
-/// - a new entry is inserted after the pinned block; entries beyond `max` are trimmed
+/// - an existing entry (same hash / same path) gets the latest copy time and source,
+///   keeping its favorite flag; a file entry also gets the latest source path
+/// - a new entry is inserted in copy-time order; entries beyond `max` are trimmed
 ///   (cross-encoding dedup waits for phase 2, see the commented-out image_content_hash).
 pub(super) fn record_image(
     history: &mut Vec<ClipEntry>,
@@ -1073,13 +1054,13 @@ pub(super) fn record_image(
         if image.source_path.is_some() {
             history[idx].image.as_mut().unwrap().source_path = image.source_path.clone();
         }
-        move_entry_to_front(history, idx);
+        let entry = history.remove(idx);
+        insert_recent_copy(history, entry);
         super::bump_history_revision();
         return true;
     }
-    let pos = insert_position(history);
-    history.insert(
-        pos,
+    insert_recent_copy(
+        history,
         ClipEntry {
             // File-reference entries keep the filename in text: the row shows it and it is
             // searchable (paste goes through the image branch; text never gets pasted).
@@ -1101,38 +1082,8 @@ pub(super) fn record_image(
     true
 }
 
-/// Pin entry `idx`: move it to the top of the pinned block. Returns the entry's NEW
-/// history index (always 0).
-pub(super) fn pin_entry(history: &mut Vec<ClipEntry>, idx: usize) -> usize {
-    if idx >= history.len() || history[idx].pinned {
-        return idx;
-    }
-    let mut e = history.remove(idx);
-    e.pinned = true;
-    history.insert(0, e);
-    super::bump_history_revision();
-    0
-}
-
-/// Unpin entry `idx`: move it to the top of the unpinned block (the newest slot). Returns
-/// the entry's NEW history index (the insert position, right after the last pinned entry).
-pub(super) fn unpin_entry(history: &mut Vec<ClipEntry>, idx: usize) -> usize {
-    if idx >= history.len() || !history[idx].pinned {
-        return idx;
-    }
-    let mut e = history.remove(idx);
-    e.pinned = false;
-    let pos = insert_position(history);
-    history.insert(pos, e);
-    super::bump_history_revision();
-    pos
-}
-
-/// Toggle the pinned state of entry `idx`; returns (the new state, the entry's NEW history
-/// index). Pure function shared by the pin-button callback and the ← shortcut; unit-tested.
-/// The new index feeds "follow-pin" selection -- the OLD index points at a different entry
-/// once the list is reordered, so it must not be used.
-pub(super) fn toggle_pin_on(history: &mut Vec<ClipEntry>, idx: usize) -> (bool, usize) {
+/// Toggle the favorite flag in place, returning the new state and the same history index.
+pub(super) fn toggle_pin_on(history: &mut [ClipEntry], idx: usize) -> (bool, usize) {
     let Some(entry) = history.get_mut(idx) else {
         return (false, idx);
     };
@@ -1304,11 +1255,6 @@ pub(super) fn max_entries() -> usize {
         )
 }
 
-/// Trim `history` to at most `max` entries, deleting the cache files of dropped image entries that
-/// no survivor still references. Returns how many entries were dropped.
-///
-/// The cap counts pinned entries too: they sit at the front, so trimming takes the tail first, and
-/// a pinned block larger than `max` is trimmed like any other (the rule recording applies).
 /// The picker's visible list: the query/kind filter, then the favorites page's pin filter.
 /// Kept pure so the favorites page and the All page derive from one ordered history.
 pub(super) fn visible_indices(history: &[ClipEntry], query: &str, favorites: bool) -> Vec<usize> {
@@ -1322,9 +1268,11 @@ pub(super) fn visible_indices(history: &[ClipEntry], query: &str, favorites: boo
 /// Restore the timeline order from `copied_at`: newest first, entries without a timestamp last,
 /// equal timestamps keep their existing relative order (stable sort).
 pub(super) fn sort_timeline(history: &mut [ClipEntry]) {
-    history.sort_by(|a, b| b.copied_at.unwrap_or(0).cmp(&a.copied_at.unwrap_or(0)));
+    history.sort_by_key(|entry| std::cmp::Reverse(entry.copied_at));
 }
 
+/// Trim the history to the cap and delete image cache files no survivor references.
+/// Returns the number of entries removed.
 pub(super) fn trim_to_max(history: &mut Vec<ClipEntry>, max: usize) -> usize {
     if history.len() <= max {
         return 0;
@@ -1354,11 +1302,7 @@ pub(super) fn trim_to_max(history: &mut Vec<ClipEntry>, max: usize) -> usize {
 /// The trim a changed entry limit applies: expiry FIRST, then the cap. Returns
 /// (expired, dropped).
 ///
-/// The order is not cosmetic. An expired entry can sit in front of a live one -- unpinning moves an
-/// entry to the front of the unpinned block and keeps its original timestamp -- so trimming first
-/// would drop the LIVE neighbour to keep a record that is about to be deleted anyway, and the write
-/// that follows would remove both. The recording poll cleans expiry after recording for the same
-/// reason: a dead record must never hold a slot against the cap.
+/// Remove expired records before they count against the cap and displace live entries.
 pub(super) fn trim_history_to_limit(
     history: &mut Vec<ClipEntry>,
     max: usize,
